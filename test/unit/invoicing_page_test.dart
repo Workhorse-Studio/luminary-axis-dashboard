@@ -392,6 +392,145 @@ void main() {
     });
   });
 
+  group('invoice dashboard periods', () {
+    test('month grouping creates every calendar month in the range', () {
+      final periods = buildInvoiceTablePeriods(
+        grouping: InvoiceTableGrouping.month,
+        range: DateTimeRange(
+          start: DateTime(2026, 1, 15, 8, 30),
+          end: DateTime(2026, 3, 2, 17, 45),
+        ),
+        terms: const <TermData>[],
+      );
+
+      expect(periods.map((period) => period.label), <String>[
+        'Jan 2026',
+        'Feb 2026',
+        'Mar 2026',
+      ]);
+      expect(periods.first.key, 'month-2026-1');
+    });
+
+    test('term grouping only includes terms overlapping the exact range', () {
+      final terms = <TermData>[
+        TermData(
+          termName: 'Term 1',
+          termStartDate: DateTime(2026, 1, 1).millisecondsSinceEpoch,
+          termEndDate: DateTime(2026, 3, 31, 23, 59, 59).millisecondsSinceEpoch,
+        ),
+        TermData(
+          termName: 'Term 2',
+          termStartDate: DateTime(2026, 4, 1).millisecondsSinceEpoch,
+          termEndDate: DateTime(2026, 6, 30, 23, 59, 59).millisecondsSinceEpoch,
+        ),
+      ];
+
+      final periods = buildInvoiceTablePeriods(
+        grouping: InvoiceTableGrouping.term,
+        range: DateTimeRange(
+          start: DateTime(2026, 3, 20),
+          end: DateTime(2026, 4, 10),
+        ),
+        terms: terms,
+      );
+
+      expect(periods.map((period) => period.label), <String>[
+        'Term 1',
+        'Term 2',
+      ]);
+      expect(periods.map((period) => period.termIndex), <int?>[0, 1]);
+    });
+
+    test('archive date parsing supports second-level timestamps', () {
+      expect(
+        parseArchivedInvoiceDate('22-08-2026 14:03:17'),
+        DateTime(2026, 8, 22, 14, 3, 17),
+      );
+      expect(parseArchivedInvoiceDate('not-a-date'), isNull);
+    });
+
+    testWidgets('compact table renders all rows without pagination', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final database = FakeFirebaseFirestore();
+      final studentReference = database.collection('users').doc('student-1');
+      await studentReference.set(<String, Object?>{'name': 'Alice Tan'});
+      final studentDocument = await studentReference.get();
+      final invoice = StudentInvoiceData(
+        invoiceDateFormatted: '22-08-2026',
+        address: '1 Test Street',
+        amtPayable: 1425,
+        dueDateFormatted: '29-08-2026',
+        entries: const <InvoiceEntry>[],
+        invoiceId: 'MANUAL-1',
+        parentName: 'Parent Tan',
+        studentName: 'Alice Tan',
+        invoiceStatus: InvoiceStatus.pendingPayment,
+        terms: 'Custom',
+      );
+      final period = InvoiceTablePeriod(
+        key: 'month-2026-8',
+        label: 'Aug 2026',
+        start: DateTime(2026, 8),
+        end: DateTime(2026, 9).subtract(const Duration(microseconds: 1)),
+      );
+      final row = InvoiceDashboardRow(
+        id: 'student-1',
+        name: 'Alice Tan',
+        document: studentDocument,
+        remarks: 'Follow up',
+        classNames: const <String>{'Mathematics'},
+        invoicesByPeriod: <String, List<DisplayedStudentInvoice>>{
+          period.key: <DisplayedStudentInvoice>[
+            DisplayedStudentInvoice(
+              invoice: invoice,
+              date: DateTime(2026, 8, 22),
+              isManual: true,
+            ),
+          ],
+        },
+      );
+      final searchController = TextEditingController();
+      final remarksController = TextEditingController(text: row.remarks);
+      addTearDown(searchController.dispose);
+      addTearDown(remarksController.dispose);
+      var invoiceOpened = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: InvoiceDashboardTable(
+              rows: <InvoiceDashboardRow>[row],
+              periods: <InvoiceTablePeriod>[period],
+              selectedRowIds: const <String>{},
+              searchController: searchController,
+              searchQuery: '',
+              onSearchChanged: (_) {},
+              onSearchSubmitted: (_) {},
+              onClearSearch: () {},
+              onSelectAll: (_) {},
+              onSelectRow: (_, _) {},
+              onNameTap: (_) {},
+              remarksControllerFor: (_) => remarksController,
+              onRemarksChanged: (_, _) {},
+              onInvoiceTap: (_, _) => invoiceOpened = true,
+            ),
+          ),
+        ),
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(DataTable2), findsOneWidget);
+      expect(find.byType(PaginatedDataTable2), findsNothing);
+      expect(find.text(r'$1425.00'), findsOneWidget);
+      expect(find.byIcon(Icons.description_outlined), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('open-invoice-MANUAL-1')));
+      expect(invoiceOpened, isTrue);
+    });
+  });
+
   group('InvoicingPageState teacher month selection', () {
     test('defaults selected teacher month to current month', () {
       final now = DateTime.now();

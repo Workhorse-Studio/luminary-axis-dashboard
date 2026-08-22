@@ -61,18 +61,47 @@ void main({bool useIntegrationBinding = true}) {
         await _pumpUntilFound(tester, find.text('E2E Client 00'));
         _expectNoRenderingErrors(tester, 'Loaded invoicing page');
 
-        expect(find.text('E2E Client 00'), findsOneWidget);
-        expect(find.text('E2E Client 15'), findsNothing);
-        expect(find.byTooltip('Next page'), findsOneWidget);
-        final invoiceTable = tester.widget<PaginatedDataTable2>(
-          find.byType(PaginatedDataTable2).first,
+        expect(
+          (await db
+                  .collection('global')
+                  .doc('archives')
+                  .collection('invoices')
+                  .get())
+              .docs,
+          isEmpty,
+          reason: 'Opening Billings must not generate or mutate invoices',
         );
-        expect(invoiceTable.rowsPerPage, invoiceRowsPerPage);
-        expect(invoiceTable.autoRowsToHeight, isFalse);
 
-        await tester.tap(find.byTooltip('Next page'));
+        const updatedTerm = TermData(
+          termName: 'E2E Term Updated',
+          termStartDate: 1735689600000,
+          termEndDate: 1798761599000,
+        );
+        await db.collection('global').doc('state').update({
+          'terms': [updatedTerm.toJson()],
+        });
+        await db
+            .collection('global')
+            .doc('state')
+            .collection('allocations')
+            .doc(updatedTerm.termName)
+            .set({});
+        await tester.tap(find.text('Refresh Invoices'));
+        await _pumpUntilFound(
+          tester,
+          find.textContaining('invoices were updated.'),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('invoice-grouping-toggle')),
+        );
         await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text(updatedTerm.termName), findsOneWidget);
+
+        expect(find.text('E2E Client 00'), findsOneWidget);
         expect(find.text('E2E Client 15'), findsOneWidget);
+        expect(find.byType(PaginatedDataTable2), findsNothing);
+        expect(find.byType(DataTable2), findsOneWidget);
+        expect(find.byTooltip('Next page'), findsNothing);
 
         final search = find.byKey(const ValueKey('invoice-name-search'));
         await tester.enterText(search, 'Clent 15');
@@ -82,7 +111,10 @@ void main({bool useIntegrationBinding = true}) {
 
         await tester.enterText(search, 'no-such-student');
         await tester.pump(const Duration(milliseconds: 250));
-        expect(find.text('No names match your search.'), findsOneWidget);
+        expect(
+          find.text('No table entries match the current filters.'),
+          findsOneWidget,
+        );
 
         await tester.enterText(search, 'Client 00');
         await tester.pump(const Duration(milliseconds: 250));
