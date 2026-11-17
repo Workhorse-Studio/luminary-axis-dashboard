@@ -48,10 +48,10 @@ class ClassCreationDialog extends StatelessWidget {
                   AxisButton.text(
                     label: 'Save',
                     onPressed: () {
-                      if (className != '') {
+                      if (className.trim().isNotEmpty) {
                         Navigator.of(context).pop(
                           ClassTemplate(
-                            className: className,
+                            className: className.trim(),
                           ),
                         );
                       } else {

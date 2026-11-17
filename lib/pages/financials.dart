@@ -5,14 +5,14 @@ final DateTime financialRevenueBaselineCutoff2026 = DateTime(2026, 7, 30);
 
 enum FinancialBreakdown { monthly, yearly }
 
-class FinancialsPage extends StatefulWidget {
-  const FinancialsPage({super.key});
+class MetricsPage extends StatefulWidget {
+  const MetricsPage({super.key});
 
   @override
-  State<FinancialsPage> createState() => _FinancialsPageState();
+  State<MetricsPage> createState() => _MetricsPageState();
 }
 
-class _FinancialsPageState extends State<FinancialsPage> {
+class _MetricsPageState extends State<MetricsPage> {
   int year = DateTime.now().year;
   late Stream<FinancialData> _financialDataStream;
 
@@ -22,7 +22,7 @@ class _FinancialsPageState extends State<FinancialsPage> {
     _financialDataStream = _watchFinancialData();
   }
 
-  Stream<FinancialData> _watchFinancialData() => watchPaidFinancialData(
+  Stream<FinancialData> _watchFinancialData() => watchMetricsData(
     database: firestore,
     year: year,
   );
@@ -37,7 +37,7 @@ class _FinancialsPageState extends State<FinancialsPage> {
   @override
   Widget build(BuildContext context) {
     return Navbar(
-      pageTitle: 'Financials',
+      pageTitle: 'Metrics',
       actions: [
         AxisButton(
           width: 60,
@@ -84,26 +84,17 @@ class _FinancialsPageState extends State<FinancialsPage> {
           if (snapshot.hasError) {
             return Center(child: Text('Error: ${snapshot.error}'));
           }
-          if (!snapshot.hasData ||
-              (snapshot.data!.monthlyData.isEmpty &&
-                  snapshot.data!.yearlyData.isEmpty)) {
-            return Center(
-              child: Text(
-                'No paid invoice data to be shown.',
-                style: heading3,
-              ),
-            );
-          }
+          if (!snapshot.hasData) return const SizedBox.shrink();
 
           final financialData = snapshot.data!;
 
           return ListView(
-            key: const ValueKey('financials-page-scroll'),
+            key: const ValueKey('metrics-page-scroll'),
             padding: const EdgeInsets.all(16.0),
             children: [
-              FinancialKpiCards(financialData: financialData),
+              MetricsKpiCards(financialData: financialData),
               const SizedBox(height: 32),
-              FinancialsCharts(financialData: financialData),
+              MetricsCharts(financialData: financialData),
               const SizedBox(height: 24),
             ],
           );
@@ -113,25 +104,28 @@ class _FinancialsPageState extends State<FinancialsPage> {
   }
 }
 
-class FinancialsCharts extends StatefulWidget {
-  const FinancialsCharts({required this.financialData, super.key});
+class MetricsCharts extends StatefulWidget {
+  const MetricsCharts({required this.financialData, super.key});
 
   final FinancialData financialData;
 
   @override
-  State<FinancialsCharts> createState() => _FinancialsChartsState();
+  State<MetricsCharts> createState() => _MetricsChartsState();
 }
 
-class _FinancialsChartsState extends State<FinancialsCharts> {
+class _MetricsChartsState extends State<MetricsCharts> {
   FinancialBreakdown _barBreakdown = FinancialBreakdown.monthly;
   FinancialBreakdown _lineBreakdown = FinancialBreakdown.monthly;
+  FinancialBreakdown _invoiceBreakdown = FinancialBreakdown.monthly;
   final ScrollController _barScrollController = ScrollController();
   final ScrollController _lineScrollController = ScrollController();
+  final ScrollController _invoiceScrollController = ScrollController();
 
   @override
   void dispose() {
     _barScrollController.dispose();
     _lineScrollController.dispose();
+    _invoiceScrollController.dispose();
     super.dispose();
   }
 
@@ -139,7 +133,7 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      _FinancialChartPanel(
+      _MetricChartPanel<FinancialChartPoint>(
         key: const ValueKey('financial-bar-chart-panel'),
         title: 'Paid Inflows vs Outflows',
         chartKeyPrefix: 'bar',
@@ -155,7 +149,7 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
         points: financialChartPoints(widget.financialData, _barBreakdown),
       ),
       const SizedBox(height: 40),
-      _FinancialChartPanel(
+      _MetricChartPanel<FinancialChartPoint>(
         key: const ValueKey('financial-line-chart-panel'),
         title: 'Net Cash Flow Trend',
         chartKeyPrefix: 'line',
@@ -169,6 +163,25 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
         },
         chartBuilder: (points) => _buildLineChart(points),
         points: financialChartPoints(widget.financialData, _lineBreakdown),
+      ),
+      const SizedBox(height: 40),
+      _MetricChartPanel<InvoiceMetricChartPoint>(
+        key: const ValueKey('invoice-status-chart-panel'),
+        title: 'Invoice Status Trend',
+        chartKeyPrefix: 'invoice-status',
+        breakdown: _invoiceBreakdown,
+        scrollController: _invoiceScrollController,
+        onBreakdownChanged: (breakdown) {
+          setState(() => _invoiceBreakdown = breakdown);
+          if (_invoiceScrollController.hasClients) {
+            _invoiceScrollController.jumpTo(0);
+          }
+        },
+        chartBuilder: _buildInvoiceStatusChart,
+        points: invoiceMetricChartPoints(
+          widget.financialData,
+          _invoiceBreakdown,
+        ),
       ),
     ],
   );
@@ -285,6 +298,96 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
     );
   }
 
+  Widget _buildInvoiceStatusChart(List<InvoiceMetricChartPoint> points) {
+    final scale = FinancialChartScale.fromValues(
+      points.expand(
+        (point) => <double>[
+          point.totals.paid,
+          point.totals.pending,
+          point.totals.overdue,
+          point.totals.pendingBilling,
+        ],
+      ),
+    );
+    const labels = <String>[
+      'Paid',
+      'Pending payment',
+      'Overdue',
+      'Pending billing',
+    ];
+    const colors = <Color>[
+      Colors.green,
+      Colors.amber,
+      Colors.red,
+      Colors.blue,
+    ];
+    return Column(
+      children: [
+        Wrap(
+          spacing: 16,
+          runSpacing: 8,
+          children: [
+            for (var index = 0; index < labels.length; index++)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(width: 10, height: 10, color: colors[index]),
+                  const SizedBox(width: 6),
+                  Text(labels[index], style: body2),
+                ],
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: BarChart(
+            BarChartData(
+              alignment: BarChartAlignment.spaceAround,
+              minY: scale.minY,
+              maxY: scale.maxY,
+              gridData: FlGridData(horizontalInterval: scale.interval),
+              titlesData: _metricChartTitles(
+                labels: points.map((point) => point.label).toList(),
+                scale: scale,
+              ),
+              barGroups: [
+                for (var index = 0; index < points.length; index++)
+                  BarChartGroupData(
+                    x: index,
+                    barRods: [
+                      for (
+                        var statusIndex = 0;
+                        statusIndex < labels.length;
+                        statusIndex++
+                      )
+                        BarChartRodData(
+                          toY: points[index].totals.values[statusIndex],
+                          color: colors[statusIndex],
+                          width: 12,
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(3),
+                          ),
+                        ),
+                    ],
+                  ),
+              ],
+              barTouchData: BarTouchData(
+                touchTooltipData: BarTouchTooltipData(
+                  getTooltipItem: (group, groupIndex, rod, rodIndex) =>
+                      BarTooltipItem(
+                        '${points[group.x].label}\n${labels[rodIndex]}: '
+                        '\$${rod.toY.toStringAsFixed(2)}',
+                        body2.copyWith(color: Colors.white),
+                      ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   FlTitlesData _financialChartTitles(
     List<FinancialChartPoint> points,
     FinancialChartScale scale,
@@ -322,6 +425,39 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
     ),
   );
 
+  FlTitlesData _metricChartTitles({
+    required List<String> labels,
+    required FinancialChartScale scale,
+  }) => FlTitlesData(
+    leftTitles: AxisTitles(
+      sideTitles: SideTitles(
+        showTitles: true,
+        interval: scale.interval,
+        getTitlesWidget: _buildCurrencyAxisTitle,
+        reservedSize: 68,
+      ),
+    ),
+    bottomTitles: AxisTitles(
+      sideTitles: SideTitles(
+        showTitles: true,
+        interval: 1,
+        getTitlesWidget: (value, meta) {
+          final index = value.round();
+          if (value != index || index < 0 || index >= labels.length) {
+            return const SizedBox.shrink();
+          }
+          return SideTitleWidget(
+            meta: meta,
+            child: Text(labels[index], style: body2),
+          );
+        },
+        reservedSize: 36,
+      ),
+    ),
+    topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+    rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+  );
+
   Widget _buildCurrencyAxisTitle(double value, TitleMeta meta) =>
       SideTitleWidget(
         meta: meta,
@@ -336,8 +472,8 @@ class _FinancialsChartsState extends State<FinancialsCharts> {
       );
 }
 
-class _FinancialChartPanel extends StatelessWidget {
-  const _FinancialChartPanel({
+class _MetricChartPanel<T> extends StatelessWidget {
+  const _MetricChartPanel({
     required this.title,
     required this.chartKeyPrefix,
     required this.breakdown,
@@ -353,8 +489,8 @@ class _FinancialChartPanel extends StatelessWidget {
   final FinancialBreakdown breakdown;
   final ValueChanged<FinancialBreakdown> onBreakdownChanged;
   final ScrollController scrollController;
-  final Widget Function(List<FinancialChartPoint> points) chartBuilder;
-  final List<FinancialChartPoint> points;
+  final Widget Function(List<T> points) chartBuilder;
+  final List<T> points;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -412,7 +548,7 @@ class _FinancialChartPanel extends StatelessWidget {
                     child: points.isEmpty
                         ? Center(
                             child: Text(
-                              'No paid invoice data for this breakdown.',
+                              'No invoice data for this breakdown.',
                               style: heading3,
                             ),
                           )
@@ -428,51 +564,63 @@ class _FinancialChartPanel extends StatelessWidget {
   );
 }
 
-class FinancialKpiCards extends StatelessWidget {
-  const FinancialKpiCards({required this.financialData, super.key});
+class MetricsKpiCards extends StatelessWidget {
+  const MetricsKpiCards({required this.financialData, super.key});
 
   final FinancialData financialData;
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      final cards = <Widget>[
-        _buildStatCard(
-          'YTD Paid Inflows',
-          '\$${financialData.ytdInflows.toStringAsFixed(2)}',
-          Colors.green,
-        ),
-        _buildStatCard(
-          'YTD Paid Outflows',
-          '\$${financialData.ytdOutflows.toStringAsFixed(2)}',
-          Colors.orange,
-        ),
-        _buildStatCard(
-          'YTD Net Cash Flow',
-          '\$${financialData.ytdNetCashFlow.toStringAsFixed(2)}',
-          Colors.blue,
-        ),
-      ];
-      if (constraints.maxWidth < 900) {
-        return Column(
-          children: [
-            for (var index = 0; index < cards.length; index++) ...[
-              cards[index],
-              if (index < cards.length - 1) const SizedBox(height: 16),
-            ],
-          ],
-        );
-      }
-      return Row(
-        children: [
-          for (var index = 0; index < cards.length; index++) ...[
-            Expanded(child: cards[index]),
-            if (index < cards.length - 1) const SizedBox(width: 16),
-          ],
-        ],
-      );
-    },
-  );
+  Widget build(BuildContext context) {
+    final cards = <Widget>[
+      _buildStatCard(
+        'Paid Revenue',
+        '\$${financialData.ytdInflows.toStringAsFixed(2)}',
+        Colors.green,
+      ),
+      _buildStatCard(
+        'Paid Payouts',
+        '\$${financialData.ytdOutflows.toStringAsFixed(2)}',
+        Colors.orange,
+      ),
+      _buildStatCard(
+        'Net Cash Flow',
+        '\$${financialData.ytdNetCashFlow.toStringAsFixed(2)}',
+        Colors.blue,
+      ),
+      _buildStatCard(
+        'Paid Invoices',
+        '\$${financialData.invoiceMetrics.paid.toStringAsFixed(2)}',
+        Colors.green,
+      ),
+      _buildStatCard(
+        'Pending Payment',
+        '\$${financialData.invoiceMetrics.pending.toStringAsFixed(2)}',
+        Colors.amber,
+      ),
+      _buildStatCard(
+        'Overdue',
+        '\$${financialData.invoiceMetrics.overdue.toStringAsFixed(2)}',
+        Colors.red,
+      ),
+      _buildStatCard(
+        'Pending Billing',
+        '\$${financialData.invoiceMetrics.pendingBilling.toStringAsFixed(2)}',
+        Colors.lightBlue,
+      ),
+    ];
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      itemCount: cards.length,
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 360,
+        mainAxisExtent: 150,
+        crossAxisSpacing: 16,
+        mainAxisSpacing: 16,
+      ),
+      itemBuilder: (context, index) => cards[index],
+    );
+  }
 
   Widget _buildStatCard(String title, String value, Color color) => AxisCard(
     width: double.infinity,
@@ -489,29 +637,32 @@ class FinancialKpiCards extends StatelessWidget {
   );
 }
 
-Stream<FinancialData> watchPaidFinancialData({
+Stream<FinancialData> watchMetricsData({
   required FirebaseFirestore database,
   required int year,
 }) => database
     .collection('global')
     .doc('archives')
     .collection('invoices')
-    .where('invoiceStatus', isEqualTo: InvoiceStatus.paymentReceived.name)
     .snapshots()
     .map(
-      (snapshot) => calculatePaidFinancialData(
+      (snapshot) => calculateMetricsData(
         snapshot.docs.map((document) => document.data()),
         year: year,
       ),
     );
 
-FinancialData calculatePaidFinancialData(
+FinancialData calculateMetricsData(
   Iterable<JSON> invoices, {
   required int year,
 }) {
   final monthlyData = <int, MonthlyFinancials>{};
   final yearlyData = <int, YearlyFinancials>{};
+  final monthlyInvoiceMetrics = <int, InvoiceStatusTotals>{};
+  final yearlyInvoiceMetrics = <int, InvoiceStatusTotals>{};
+  final invoiceMetrics = InvoiceStatusTotals();
   var ytdInflows = 0.0;
+  var ytdOutflows = 0.0;
 
   final baselineYear = financialRevenueBaselineCutoff2026.year;
   final baselineMonth = financialRevenueBaselineCutoff2026.month;
@@ -533,10 +684,8 @@ FinancialData calculatePaidFinancialData(
   }
 
   for (final data in invoices) {
-    if (data['invoiceStatus'] != InvoiceStatus.paymentReceived.name) continue;
     final date = _parseFinancialInvoiceDate(data);
     if (date == null) continue;
-
     final invoiceType =
         data['invoiceType'] ??
         (data.containsKey('amtPayable')
@@ -544,34 +693,84 @@ FinancialData calculatePaidFinancialData(
             : data.containsKey('amtDue')
             ? 'teacher'
             : null);
-    // Student invoices are the current source of truth for fulfilled inflows.
-    // Outflows intentionally remain untracked until a reliable source exists.
-    if (invoiceType != 'student') continue;
-    final amountValue = data['amtPayable'];
+    final amountValue = invoiceType == 'student'
+        ? data['amtPayable']
+        : data['amtDue'];
     if (amountValue is! num) continue;
     final amount = amountValue.toDouble();
-    if (date.year == baselineYear &&
-        !date.isAfter(financialRevenueBaselineCutoff2026)) {
+    InvoiceStatus status;
+    try {
+      status = InvoiceStatus.fromJson(
+        (data['invoiceStatus'] as String?) ?? InvoiceStatus.pendingBilling.name,
+      );
+    } catch (_) {
       continue;
     }
 
-    yearlyData
-            .putIfAbsent(date.year, () => YearlyFinancials(date.year))
-            .inflows +=
-        amount;
-    if (date.year == year) {
-      final monthFinancials = monthlyData.putIfAbsent(
-        date.month,
-        () => MonthlyFinancials(date.month),
-      );
-      monthFinancials.inflows += amount;
-      ytdInflows += amount;
+    // Archived invoices are set aside: they contribute to no metric, no
+    // status total, and no revenue figure.
+    if (status.isArchived) continue;
+
+    if (invoiceType == 'student') {
+      yearlyInvoiceMetrics
+          .putIfAbsent(date.year, InvoiceStatusTotals.new)
+          .add(status, amount);
+      if (date.year == year) {
+        monthlyInvoiceMetrics
+            .putIfAbsent(date.month, InvoiceStatusTotals.new)
+            .add(status, amount);
+        invoiceMetrics.add(status, amount);
+      }
+    }
+
+    if (status != InvoiceStatus.paymentReceived) continue;
+    final yearFinancials = yearlyData.putIfAbsent(
+      date.year,
+      () => YearlyFinancials(date.year),
+    );
+    if (invoiceType == 'student') {
+      if (date.year == baselineYear &&
+          !date.isAfter(financialRevenueBaselineCutoff2026)) {
+        continue;
+      }
+      yearFinancials.inflows += amount;
+      if (date.year == year) {
+        monthlyData
+                .putIfAbsent(
+                  date.month,
+                  () => MonthlyFinancials(date.month),
+                )
+                .inflows +=
+            amount;
+        ytdInflows += amount;
+      }
+    } else if (invoiceType == 'teacher') {
+      yearFinancials.outflows += amount;
+      if (date.year == year) {
+        monthlyData
+                .putIfAbsent(
+                  date.month,
+                  () => MonthlyFinancials(date.month),
+                )
+                .outflows +=
+            amount;
+        ytdOutflows += amount;
+      }
     }
   }
 
   return FinancialData(
     ytdInflows: ytdInflows,
-    ytdOutflows: 0,
+    ytdOutflows: ytdOutflows,
+    invoiceMetrics: invoiceMetrics,
+    monthlyInvoiceMetrics: [
+      for (final entry in monthlyInvoiceMetrics.entries)
+        MonthlyInvoiceMetrics(entry.key, entry.value),
+    ]..sort((left, right) => left.month.compareTo(right.month)),
+    yearlyInvoiceMetrics: [
+      for (final entry in yearlyInvoiceMetrics.entries)
+        YearlyInvoiceMetrics(entry.key, entry.value),
+    ]..sort((left, right) => left.year.compareTo(right.year)),
     monthlyData: monthlyData.values.toList()
       ..sort((a, b) => a.month.compareTo(b.month)),
     yearlyData: yearlyData.values.toList()
@@ -580,15 +779,55 @@ FinancialData calculatePaidFinancialData(
 }
 
 DateTime? _parseFinancialInvoiceDate(JSON invoice) {
+  final generatedAt = invoiceLifecycleDate(invoice['generatedAt']);
+  if (generatedAt != null) return generatedAt;
   final timestamp = invoice['invoiceDate'];
   if (timestamp is Timestamp) return timestamp.toDate();
   final formatted = invoice['invoiceDateFormatted'];
   if (formatted is! String || formatted.trim().isEmpty) return null;
-  try {
-    return DateFormat('d-M-y').parseStrict(formatted.trim());
-  } on FormatException {
-    return null;
+  return parseInvoiceLifecycleFormattedDate(formatted);
+}
+
+class InvoiceStatusTotals {
+  double paid = 0;
+  double pending = 0;
+  double overdue = 0;
+  double pendingBilling = 0;
+
+  List<double> get values => <double>[
+    paid,
+    pending,
+    overdue,
+    pendingBilling,
+  ];
+
+  void add(InvoiceStatus status, double amount) {
+    switch (status) {
+      case InvoiceStatus.paymentReceived:
+        paid += amount;
+      case InvoiceStatus.pendingPayment:
+        pending += amount;
+      case InvoiceStatus.pendingLatePayment:
+        overdue += amount;
+      case InvoiceStatus.pendingBilling:
+        pendingBilling += amount;
+      case InvoiceStatus.archived:
+        // Archived invoices are excluded from every status total.
+        break;
+    }
   }
+}
+
+class MonthlyInvoiceMetrics {
+  const MonthlyInvoiceMetrics(this.month, this.totals);
+  final int month;
+  final InvoiceStatusTotals totals;
+}
+
+class YearlyInvoiceMetrics {
+  const YearlyInvoiceMetrics(this.year, this.totals);
+  final int year;
+  final InvoiceStatusTotals totals;
 }
 
 class FinancialData {
@@ -596,13 +835,19 @@ class FinancialData {
   final double ytdOutflows;
   final List<MonthlyFinancials> monthlyData;
   final List<YearlyFinancials> yearlyData;
+  final InvoiceStatusTotals invoiceMetrics;
+  final List<MonthlyInvoiceMetrics> monthlyInvoiceMetrics;
+  final List<YearlyInvoiceMetrics> yearlyInvoiceMetrics;
 
   FinancialData({
     required this.ytdInflows,
     required this.ytdOutflows,
     required this.monthlyData,
     this.yearlyData = const <YearlyFinancials>[],
-  });
+    InvoiceStatusTotals? invoiceMetrics,
+    this.monthlyInvoiceMetrics = const <MonthlyInvoiceMetrics>[],
+    this.yearlyInvoiceMetrics = const <YearlyInvoiceMetrics>[],
+  }) : invoiceMetrics = invoiceMetrics ?? InvoiceStatusTotals();
 
   double get ytdNetCashFlow => ytdInflows - ytdOutflows;
 }
@@ -612,7 +857,6 @@ class MonthlyFinancials {
   double inflows = 0.0;
   double outflows = 0.0;
   bool includesRevenueBaseline = false;
-
   MonthlyFinancials(this.month);
 
   double get netCashFlow => inflows - outflows;
@@ -623,7 +867,6 @@ class YearlyFinancials {
   double inflows = 0.0;
   double outflows = 0.0;
   bool includesRevenueBaseline = false;
-
   YearlyFinancials(this.year);
 
   double get netCashFlow => inflows - outflows;
@@ -641,7 +884,6 @@ class FinancialChartPoint {
   final double inflows;
   final double outflows;
   final bool includesRevenueBaseline;
-
   double get netCashFlow => inflows - outflows;
 }
 
@@ -671,6 +913,37 @@ List<FinancialChartPoint> financialChartPoints(
         inflows: item.inflows,
         outflows: item.outflows,
         includesRevenueBaseline: item.includesRevenueBaseline,
+      ),
+  ];
+}
+
+class InvoiceMetricChartPoint {
+  const InvoiceMetricChartPoint({required this.label, required this.totals});
+  final String label;
+  final InvoiceStatusTotals totals;
+}
+
+List<InvoiceMetricChartPoint> invoiceMetricChartPoints(
+  FinancialData data,
+  FinancialBreakdown breakdown,
+) {
+  if (breakdown == FinancialBreakdown.monthly) {
+    final metricsByMonth = <int, InvoiceStatusTotals>{
+      for (final item in data.monthlyInvoiceMetrics) item.month: item.totals,
+    };
+    return <InvoiceMetricChartPoint>[
+      for (var month = 1; month <= 12; month++)
+        InvoiceMetricChartPoint(
+          label: DateFormat.MMM().format(DateTime(0, month)),
+          totals: metricsByMonth[month] ?? InvoiceStatusTotals(),
+        ),
+    ];
+  }
+  return <InvoiceMetricChartPoint>[
+    for (final item in data.yearlyInvoiceMetrics)
+      InvoiceMetricChartPoint(
+        label: item.year.toString(),
+        totals: item.totals,
       ),
   ];
 }

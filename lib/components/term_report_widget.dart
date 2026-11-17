@@ -19,275 +19,179 @@ class TermReportWidgetState extends State<TermReportWidget> {
     (studentId) async =>
         await firestore.collection('users').doc(studentId).get(),
   );
-  final GenericCache<DocumentSnapshot<JSON>> classesCache = GenericCache(
-    (classId) async => await firestore.collection('classes').doc(classId).get(),
-  );
   late TeacherData teacherData;
-  GlobalState? globalState;
+  late GlobalState globalState;
+  late TermAllocation allocData;
+  final Map<String, ClassData> classes = {};
+
+  /// The held session keys of each class credited to this teacher.
+  Map<String, List<String>> sessionKeysByClass = {};
+  ({int month, int term, int allTime}) totals = (
+    month: 0,
+    term: 0,
+    allTime: 0,
+  );
+
+  /// Whether the date columns cover the whole term rather than this month.
+  bool? wholeTerm;
+  Future<int>? loaded;
+
+  Future<int> load() async {
+    globalState = GlobalState.fromJson(
+      (await firestore.collection('global').doc('state').get()).data()!,
+    );
+    final teacherJson =
+        (await firestore.collection('users').doc(widget.teacherId).get())
+            .data()!;
+    teacherData = TeacherData.fromJson(teacherJson);
+    final assignmentsByClass = await classRosterRepository.assignmentsByClass();
+    final classIds = {
+      ...teacherData.classIds,
+      for (final entry in assignmentsByClass.entries)
+        if (entry.value.any((a) => a.teacherId == widget.teacherId)) entry.key,
+    };
+    for (final classId in classIds) {
+      final json = (await firestore.collection('classes').doc(classId).get())
+          .data();
+      if (json != null) classes[classId] = ClassData.fromJson(json);
+    }
+    sessionKeysByClass = teacherSessionKeysByClass(
+      teacherId: widget.teacherId,
+      currentClassIds: teacherData.classIds.toSet(),
+      classes: classes,
+      assignmentsByClass: assignmentsByClass,
+    );
+    totals = teacherSessionTotals(
+      sessionKeysByClass: sessionKeysByClass,
+      classes: classes,
+      globalState: globalState,
+      termIndex: widget.termIndex,
+      priorSessionCount:
+          (teacherJson['priorSessionCount'] as num?)?.toInt() ?? 0,
+    );
+    final allocDoc = await firestore
+        .collection('global')
+        .doc('state')
+        .collection('allocations')
+        .doc(globalState.terms[widget.termIndex].termName)
+        .get();
+    allocData = (!allocDoc.exists || allocDoc.data() == null)
+        ? TermAllocation(sessions: {})
+        : TermAllocation.fromJson(allocDoc.data()!);
+    // This month's dates only make sense while the term is running.
+    wholeTerm ??=
+        widget.termIndex !=
+        monthKeyToTermIndex(
+          globalState,
+          DateTime.now().toTimestampStringShort(),
+        );
+    return 0;
+  }
+
+  bool _inTerm(String key) =>
+      monthKeyToTermIndex(globalState, key) == widget.termIndex;
+
+  bool _inThisMonth(String key) {
+    final day = attendanceKeyToDateTime(key);
+    final now = DateTime.now();
+    return day.year == now.year && day.month == now.month;
+  }
+
+  String _dateLabel(String attendanceKey) {
+    final parts = attendanceBaseDateKey(attendanceKey).split('-');
+    return '${parts[0]}-${parts[1]} ${attendanceSessionLabel(attendanceKey)}';
+  }
+
+  Future<({List<DataRow> rows, String className, List<String> dates})>
+  generateReportContent(String classId) async {
+    final cd = classes[classId]!;
+    final credited = sessionKeysByClass[classId] ?? const <String>[];
+    final List<String> shownDates = [
+      for (final key in credited)
+        if (_inTerm(key) && (wholeTerm! || _inThisMonth(key))) key,
+    ];
+    // A student's balance is against every session of the class this term,
+    // whoever taught it.
+    final List<String> classTermDates = [
+      for (final key in heldAttendanceKeys(cd))
+        if (_inTerm(key)) key,
+    ];
+
+    // Students allocated sessions this term are listed even before they
+    // attend one.
+    final Set<String> studentIds = {
+      for (final date in shownDates) ...cd.attendance[date]!.keys,
+      for (final entry in (allocData.sessions[classId] ?? {}).entries)
+        if (entry.value > 0) entry.key,
+    };
+    final students = <({String id, StudentData data})>[];
+    for (final studentId in studentIds) {
+      final json = (await studentCache.get(studentId)).data();
+      if (json == null) continue;
+      final data = StudentData.fromJson(json);
+      // A withdrawn student's leftover allocation is not billed, so they are
+      // only listed for sessions they actually have records for.
+      if (data.withdrawn[classId] == true &&
+          !classTermDates.any(
+            (key) => cd.attendance[key]!.containsKey(studentId),
+          )) {
+        continue;
+      }
+      students.add((id: studentId, data: data));
+    }
+    students.sort(
+      (a, b) => a.data.name.toLowerCase().compareTo(b.data.name.toLowerCase()),
+    );
+
+    final List<DataRow> rows = [];
+    for (final student in students) {
+      final int attendedSessions = classTermDates
+          .where((key) => cd.attendance[key]![student.id]?.isPresent ?? false)
+          .length;
+      // Matches invoicing: only the allocation is billed, so an unallocated
+      // student starts at 0 and attending shows as a negative balance.
+      final int allocated = allocData.sessions[classId]?[student.id] ?? 0;
+      final int initialCount = allocated < 0 ? 0 : allocated;
+      final int finalCount = initialCount - attendedSessions;
+
+      rows.add(
+        DataRow(
+          cells: [
+            DataCell(Text(student.data.name, style: body2)),
+            DataCell(Text(student.data.level?.label ?? '', style: body2)),
+            for (final key in shownDates)
+              DataCell(
+                Text(
+                  switch (cd.attendance[key]![student.id]) {
+                    null => ' ',
+                    final status when status.isPresent => _dateLabel(key),
+                    _ => 'X',
+                  },
+                  style: body2,
+                ),
+              ),
+            DataCell(Text('$initialCount', style: body2)),
+            DataCell(Text('$finalCount', style: body2)),
+          ],
+        ),
+      );
+    }
+    // Calendar month, like the teacher's monthly total, even where the month
+    // straddles two terms.
+    return (
+      rows: rows,
+      className:
+          '${cd.name} · ${credited.where(_inThisMonth).length} this month · '
+          '${credited.where(_inTerm).length} this term',
+      dates: shownDates.map(_dateLabel).toList(),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return FutureBuilderTemplate(
-      future: () async {
-        globalState ??= GlobalState.fromJson(
-          (await firestore.collection('global').doc('state').get()).data()!,
-        );
-        teacherData = TeacherData.fromJson(
-          (await firestore.collection('users').doc(widget.teacherId!).get())
-              .data()!,
-        );
-        await studentAttendanceStore.ensureInit(
-          globalState: globalState!,
-          classesCache: classesCache,
-          studentCache: studentCache,
-        );
-        return 0;
-      }(),
-      builder: (context, snapshot) {
-        final List<Widget> widgets = [];
-
-        bool createWidgetsForReport(int termIndex) {
-          final List<DataRow> rows = [];
-          final Map<String, Map<String, List<String?>>> currentTerm =
-              studentAttendanceStore.termReports[termIndex];
-
-          bool empty = true;
-          int numSessionsForClass = 0;
-          for (final studentEntry in currentTerm.entries) {
-            for (final classEntry in studentEntry.value.entries) {
-              empty = false;
-              rows.add(
-                DataRow(
-                  cells: [
-                    DataCell(
-                      Row(
-                        children: [
-                          FutureBuilderTemplate(
-                            future: (() async => (StudentData.fromJson(
-                              (await studentCache.get(
-                                studentEntry.key,
-                              )).data()!,
-                            )).name)(),
-                            builder: (_, snapshot) => Text(
-                              "${snapshot.data}",
-                              style: body2,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    DataCell(
-                      Text(
-                        'Lvl',
-                        style: body2,
-                      ),
-                    ),
-                    for (final str in classEntry.value)
-                      DataCell(
-                        Text(
-                          str ?? '',
-                          style: body2,
-                        ),
-                      ),
-                    DataCell(
-                      Text(
-                        '0',
-                        style: body2,
-                      ),
-                    ),
-                    DataCell(
-                      Text(
-                        '0',
-                        style: body2,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }
-            widgets.addAll([
-              AxisCard(
-                header: teacherData?.name ?? '',
-                width: MediaQuery.of(context).size.width * 0.85,
-                height: null,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: DataTable(
-                    dividerThickness: 0.5,
-                    border: TableBorder(
-                      verticalInside: BorderSide(
-                        color: AxisColors.blackPurple20.withValues(alpha: 0.15),
-                        width: 1,
-                      ),
-                      horizontalInside: BorderSide(
-                        color: AxisColors.blackPurple20.withValues(alpha: 0.15),
-                        width: 1,
-                      ),
-                    ),
-                    columns: [
-                      for (final c in [
-                        'Name',
-                        'Level',
-                        for (final str in studentEntry.value.values.first)
-                          'Date',
-                        'Initial Count',
-                        'Final Count',
-                      ])
-                        DataColumn(
-                          columnWidth: IntrinsicColumnWidth(flex: 1),
-                          label: Text(
-                            c.toString(),
-                            style: body2.copyWith(
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                    ],
-                    rows: rows,
-                  ),
-                ),
-              ),
-
-              const SizedBox(height: 40),
-            ]);
-          }
-          return empty;
-        }
-
-        Future<({List<DataRow> rows, String className, List<String> dates})>
-        generateReportContent(String classId, int termIndex) async {
-          final List<DataRow> rows = [];
-          final cd = ClassData.fromJson(
-            (await classesCache.get(classId)).data()!,
-          );
-
-          final List<String> termDates = [];
-          for (final attEntry in cd.attendance.entries) {
-            if (monthKeyToTermIndex(globalState!, attEntry.key) == termIndex) {
-              termDates.add(attEntry.key);
-            }
-          }
-
-          termDates.sort(compareAttendanceKeys);
-
-          final allocDoc = await firestore
-              .collection('global')
-              .doc('state')
-              .collection('allocations')
-              .doc(globalState!.terms[termIndex].termName)
-              .get();
-
-          final TermAllocation allocData =
-              (!allocDoc.exists || allocDoc.data() == null)
-              ? TermAllocation(sessions: {})
-              : TermAllocation.fromJson(allocDoc.data()!);
-
-          final Set<String> studentIds = {};
-          for (final date in termDates) {
-            studentIds.addAll(cd.attendance[date]!.keys);
-          }
-
-          for (final studentId in studentIds) {
-            final List<DataCell> studentCells = [];
-            final List<String> stringValues = [];
-
-            for (final attendanceKey in termDates) {
-              final studentStatus = cd.attendance[attendanceKey]![studentId];
-              if (studentStatus != null) {
-                final baseDateParts = attendanceBaseDateKey(
-                  attendanceKey,
-                ).split('-');
-                final str = studentStatus.isPresent
-                    ? '${baseDateParts[0]}-${baseDateParts[1]} ${attendanceSessionLabel(attendanceKey)}'
-                    : 'X';
-                studentCells.add(DataCell(Text(str, style: body2)));
-                stringValues.add(str);
-              } else {
-                studentCells.add(DataCell(Text(' ', style: body2)));
-                stringValues.add(' ');
-              }
-            }
-
-            int initialCount = allocData.sessions[classId]?[studentId] ?? 0;
-            if (initialCount == -1) {
-              initialCount = 0;
-            }
-
-            int attendedSessions = stringValues
-                .where((d) => d != 'X' && d != ' ')
-                .length;
-            int finalCount = initialCount - attendedSessions;
-            double progress = initialCount > 0
-                ? (1 - (finalCount / initialCount))
-                : 0.0;
-
-            rows.add(
-              DataRow(
-                cells: [
-                  DataCell(
-                    Row(
-                      children: [
-                        FutureBuilderTemplate(
-                          future: (() async => (StudentData.fromJson(
-                            (await studentCache.get(studentId)).data()!,
-                          )).name)(),
-                          builder: (_, snapshot) => Text(
-                            "${snapshot.data}",
-                            style: body2,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  DataCell(
-                    FutureBuilderTemplate(
-                      future: (() async => ClassData.fromJson(
-                        (await classesCache.get(classId)).data()!,
-                      ).name)(),
-                      builder: (_, snapshot) => Text(
-                        snapshot.data!,
-                        style: body2,
-                      ),
-                    ),
-                  ),
-                  ...studentCells,
-                  DataCell(
-                    Text(
-                      '$initialCount',
-                      style: body2,
-                    ),
-                  ),
-                  DataCell(
-                    Text(
-                      '$finalCount',
-                      style: body2,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }
-          return (
-            rows: rows,
-            className: cd.name,
-            dates: termDates.map((attendanceKey) {
-              final parts = attendanceBaseDateKey(attendanceKey).split('-');
-              return '${parts[0]}-${parts[1]} ${attendanceSessionLabel(attendanceKey)}';
-            }).toList(),
-          );
-        }
-
-        // createWidgetsForReport(widget.termIndex);
-        /* if (createWidgetsForReport(
-          widget.termIndex ?? globalState!.currentTermNum,
-        )) {
-          return Center(
-            child: Text(
-              'No attendance information to show.',
-              style: heading3,
-            ),
-          );
-        } */
+      future: loaded ??= load(),
+      builder: (context, _) {
         return Padding(
           padding: const EdgeInsets.only(left: 40, right: 40),
           child: Column(
@@ -296,15 +200,40 @@ class TermReportWidgetState extends State<TermReportWidget> {
 
               SizedBox(
                 width: double.infinity,
-                height: 80,
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsetsGeometry.only(left: 40),
-                    child: Text(
-                      teacherData.name,
-                      style: heading1,
-                    ),
+                height: 110,
+                child: Padding(
+                  padding: const EdgeInsetsGeometry.only(left: 40),
+                  child: Row(
+                    children: [
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            teacherData.name,
+                            style: heading1,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'This month: ${totals.month} · '
+                            '${globalState.terms[widget.termIndex].termName}: '
+                            '${totals.term} · All-time: ${totals.allTime}',
+                            style: heading3,
+                          ),
+                        ],
+                      ),
+                      const Spacer(),
+                      AxisButton.text(
+                        width: 220,
+                        label: wholeTerm!
+                            ? 'Show This Month'
+                            : 'Show Whole Term',
+                        icon: Icons.date_range,
+                        onPressed: () => setState(() {
+                          wholeTerm = !wholeTerm!;
+                        }),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -313,9 +242,10 @@ class TermReportWidgetState extends State<TermReportWidget> {
                   scrollDirection: Axis.vertical,
                   child: Column(
                     children: [
-                      for (final clId in teacherData.classIds) ...[
+                      for (final clId in sessionKeysByClass.keys) ...[
                         FutureBuilderTemplate(
-                          future: generateReportContent(clId, widget.termIndex),
+                          key: ValueKey((clId, wholeTerm)),
+                          future: generateReportContent(clId),
                           builder: (context, snapshot) => AxisCard(
                             header: snapshot.data!.className,
                             width: MediaQuery.of(context).size.width * 0.85,
@@ -374,6 +304,65 @@ class TermReportWidgetState extends State<TermReportWidget> {
           ),
         );
       },
+    );
+  }
+}
+
+/// The signed-in teacher's own term report: session dates per student and
+/// session totals, with a term picker.
+class TeacherSessionsView extends StatefulWidget {
+  const TeacherSessionsView({super.key});
+
+  @override
+  State<StatefulWidget> createState() => TeacherSessionsViewState();
+}
+
+class TeacherSessionsViewState extends State<TeacherSessionsView> {
+  List<TermData>? terms;
+  int termIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilderTemplate(
+      future: () async {
+        if (terms == null) {
+          final globalState = GlobalState.fromJson(
+            (await firestore.collection('global').doc('state').get()).data()!,
+          );
+          terms = globalState.terms;
+          termIndex = monthKeyToTermIndex(
+            globalState,
+            DateTime.now().toTimestampStringShort(),
+          );
+        }
+        return terms!;
+      }(),
+      builder: (context, snapshot) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 80, top: 30),
+            child: AxisDropdownButton<int>(
+              width: 140,
+              entries: [
+                for (final (i, term) in snapshot.data!.indexed)
+                  (term.termName, i),
+              ],
+              initialSelection: termIndex,
+              onSelected: (value) => setState(() {
+                if (value != null) termIndex = value;
+              }),
+            ),
+          ),
+          Expanded(
+            child: TermReportWidget(
+              key: ValueKey(termIndex),
+              teacherId: auth.currentUser!.uid,
+              termIndex: termIndex,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

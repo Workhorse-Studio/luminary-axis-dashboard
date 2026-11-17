@@ -34,8 +34,8 @@ class AxisDropdownButtonState<T> extends State<AxisDropdownButton<T>> {
     return NeumorphicButton(
       style: NeumorphicStyle(
         boxShape: NeumorphicBoxShape.stadium(),
-        border: NeumorphicBorder(color: AxisColors.blackPurple20),
-        color: AxisColors.blackPurple30.withValues(alpha: 0.3),
+        border: NeumorphicBorder(color: axisControlBorderSide.color),
+        color: axisControlSurfaceColor,
         shadowLightColor: AxisColors.blackPurple20.withValues(alpha: 0.7),
       ),
       padding: const EdgeInsets.all(0),

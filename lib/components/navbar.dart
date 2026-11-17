@@ -83,7 +83,8 @@ class NavbarState extends State<Navbar> {
                             child: AxisButton.text(
                               label: r.label,
                               isHighlighted:
-                                  r.slug == ModalRoute.of(context)?.settings.name,
+                                  r.slug ==
+                                  ModalRoute.of(context)?.settings.name,
                               width: double.infinity,
                               icon: r.icon,
                               onPressed: () =>
@@ -101,16 +102,24 @@ class NavbarState extends State<Navbar> {
                   bottom: 5,
                   top: 5,
                 ),
-                child: AxisButton.text(
-                  label: Routes.login.label,
-                  isHighlighted:
-                      Routes.login.slug ==
-                      ModalRoute.of(context)?.settings.name,
-                  width: double.infinity,
-                  icon: Routes.login.icon,
-                  onPressed: () =>
-                      Navigator.of(context).pushNamed(Routes.login.slug),
-                ),
+                child: auth.currentUser == null
+                    ? AxisButton.text(
+                        label: Routes.login.label,
+                        isHighlighted:
+                            Routes.login.slug ==
+                            ModalRoute.of(context)?.settings.name,
+                        width: double.infinity,
+                        icon: Routes.login.icon,
+                        onPressed: () =>
+                            Navigator.of(context).pushNamed(Routes.login.slug),
+                      )
+                    : AxisButton.text(
+                        key: const ValueKey('navbar-sign-out'),
+                        label: 'Sign out',
+                        width: double.infinity,
+                        icon: Icons.logout,
+                        onPressed: () => signOutAndReturnToLogin(context),
+                      ),
               ),
               const SizedBox(height: 40),
             ],
@@ -149,8 +158,18 @@ class NavbarState extends State<Navbar> {
   }
 
   @override
-  void dispose() async {
-    await sub.cancel();
+  void dispose() {
+    sub.cancel();
     super.dispose();
   }
+}
+
+/// Signs the user out and clears the navigation stack, so a page opened by the
+/// previous user can never be shown to whoever signs in next.
+Future<void> signOutAndReturnToLogin(BuildContext context) async {
+  final navigator = Navigator.of(context);
+  await auth.signOut();
+  role = '';
+  isAdmin = false;
+  navigator.pushNamedAndRemoveUntil(Routes.login.slug, (_) => false);
 }

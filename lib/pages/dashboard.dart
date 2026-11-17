@@ -18,6 +18,11 @@ class DashboardPageState extends State<DashboardPage> {
   final GenericCache<DocumentSnapshot<JSON>> teachersCache = GenericCache(
     (teacherId) async => firestore.collection('users').doc(teacherId).get(),
   );
+  final GenericCache<DocumentSnapshot<JSON>> studentsCache = GenericCache(
+    (studentId) async => firestore.collection('users').doc(studentId).get(),
+  );
+  final Set<String> pendingClassFilters = <String>{};
+  final Set<StudentLevel> pendingLevelFilters = <StudentLevel>{};
 
   /// { studentId : { classId: teacherId } }
   final Map<String, Map<String, String?>> assignedTeachers = {};
@@ -26,25 +31,10 @@ class DashboardPageState extends State<DashboardPage> {
   Widget build(BuildContext context) {
     return Navbar(
       pageTitle: 'Dashboard',
-      actions: [
-        RichText(
-          text: TextSpan(
-            text: 'powered by',
-            style: body2,
-            children: [
-              TextSpan(
-                text: '  Luminary',
-                style: heading3,
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 20),
-      ],
       body: (_) => Align(
         alignment: Alignment.topLeft,
         child: switch (role) {
-          'teacher' => SizedBox(),
+          'teacher' => const TeacherSessionsView(),
           'admin' => FutureBuilderTemplate(
             future: () async {
               if (!hasLoaded) {
@@ -62,6 +52,11 @@ class DashboardPageState extends State<DashboardPage> {
                   query: firestore
                       .collection('users')
                       .where('role', whereIn: const ['teacher', 'admin']),
+                );
+                await studentsCache.initAll(
+                  query: firestore
+                      .collection('users')
+                      .where('role', isEqualTo: 'student'),
                 );
                 hasLoaded = true;
               }
@@ -97,15 +92,13 @@ class DashboardPageState extends State<DashboardPage> {
                                 )
                               : globalState;
 
-                          return currentTerm = gs!.terms[gs.currentTermNum];
+                          return currentTerm =
+                              gs!.terms[gs.effectiveCurrentTermNum];
                         }(),
                         builder: (context, snapshot) =>
-                            (currentTerm.hasEndDateSet &&
-                                DateTime.now().isSameDayAs(
-                                  DateTime.fromMillisecondsSinceEpoch(
-                                    currentTerm.termEndDate,
-                                  ),
-                                ))
+                            // A term's first day is the day the previous
+                            // one ended.
+                            DateTime.now().isSameDayAs(currentTerm.startDay)
                             ? Text(
                                 'New Term Setup Required\nPlease update initial session allocations for students before logging attendance for the new term.',
                                 style: body2,
@@ -118,22 +111,100 @@ class DashboardPageState extends State<DashboardPage> {
                       const SizedBox(height: 10),
                       FutureBuilderTemplate(
                         future: () async {
-                          return (await firestore
-                                  .collection('global')
-                                  .doc('state')
-                                  .collection('pendingOnboarding')
-                                  .get())
-                              .docs;
+                          final results = await Future.wait([
+                            firestore
+                                .collection('global')
+                                .doc('state')
+                                .collection('pendingOnboarding')
+                                .get(),
+                            firestore.collection('templates').get(),
+                          ]);
+                          return (
+                            pending: results[0].docs,
+                            templates: results[1].docs,
+                          );
                         }(),
                         builder: (context, snapshot) {
-                          return snapshot.data!.isEmpty
-                              ? Center(
+                          final pending = snapshot.data!.pending;
+                          final templates = snapshot.data!.templates;
+                          final visibleCards = <Widget>[
+                            for (final poDoc in pending)
+                              ...generateSeparateOnboardingForEachClass(
+                                poDoc,
+                                450,
+                              ),
+                          ];
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              AxisControlTheme(
+                                child: Wrap(
+                                  key: const Key(
+                                    'pending-onboarding-filters',
+                                  ),
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [
+                                    for (final template in templates)
+                                      FilterChip(
+                                        key: ValueKey(
+                                          'pending-class-filter-${template.id}',
+                                        ),
+                                        label: Text(
+                                          ClassTemplate.fromJson(
+                                            template.data(),
+                                          ).className,
+                                        ),
+                                        selected: pendingClassFilters.contains(
+                                          template.id,
+                                        ),
+                                        onSelected: (selected) => setState(() {
+                                          selected
+                                              ? pendingClassFilters.add(
+                                                  template.id,
+                                                )
+                                              : pendingClassFilters.remove(
+                                                  template.id,
+                                                );
+                                        }),
+                                      ),
+                                    for (final level in StudentLevel.values)
+                                      FilterChip(
+                                        key: ValueKey(
+                                          'pending-level-filter-${level.name}',
+                                        ),
+                                        label: Text(level.label),
+                                        selected: pendingLevelFilters.contains(
+                                          level,
+                                        ),
+                                        onSelected: (selected) => setState(() {
+                                          selected
+                                              ? pendingLevelFilters.add(level)
+                                              : pendingLevelFilters.remove(
+                                                  level,
+                                                );
+                                        }),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              if (pending.isEmpty)
+                                Center(
                                   child: Text(
                                     'No students pending onboarding.',
                                     style: heading3,
                                   ),
                                 )
-                              : LayoutBuilder(
+                              else if (visibleCards.isEmpty)
+                                Center(
+                                  child: Text(
+                                    'No pending students match these filters.',
+                                    style: heading3,
+                                  ),
+                                )
+                              else
+                                LayoutBuilder(
                                   builder: (context, constraints) {
                                     const double minWidth = 450;
                                     const double spacing = 20;
@@ -150,7 +221,7 @@ class DashboardPageState extends State<DashboardPage> {
                                       spacing: spacing,
                                       runSpacing: spacing,
                                       children: [
-                                        for (final poDoc in snapshot.data!)
+                                        for (final poDoc in pending)
                                           ...generateSeparateOnboardingForEachClass(
                                             poDoc,
                                             itemWidth,
@@ -158,7 +229,9 @@ class DashboardPageState extends State<DashboardPage> {
                                       ],
                                     );
                                   },
-                                );
+                                ),
+                            ],
+                          );
                         },
                       ),
                       const SizedBox(height: 60),
@@ -253,10 +326,9 @@ class DashboardPageState extends State<DashboardPage> {
                                                   ),
                                                   const Spacer(),
                                                   Text(
-                                                    ClassData.fromJson(
-                                                          clEntry.value.data()!,
-                                                        ).studentIds.length
-                                                        .toString(),
+                                                    activeStudentCountForClass(
+                                                      clEntry.key,
+                                                    ).toString(),
                                                     style: body2,
                                                     textAlign: TextAlign.right,
                                                   ),
@@ -383,8 +455,15 @@ class DashboardPageState extends State<DashboardPage> {
                                                       );
                                                       final String msg;
                                                       if (tData != null) {
+                                                        final previousClassIds =
+                                                            TeacherData.fromJson(
+                                                              teacherEntry.value
+                                                                  .data()!,
+                                                            ).classIds.toSet();
                                                         await firestore
-                                                            .collection('users')
+                                                            .collection(
+                                                              'users',
+                                                            )
                                                             .doc(
                                                               teacherEntry.key,
                                                             )
@@ -401,7 +480,9 @@ class DashboardPageState extends State<DashboardPage> {
                                                                   .classIds) {
                                                             final clDoc =
                                                                 await classesCache
-                                                                    .get(clId);
+                                                                    .get(
+                                                                      clId,
+                                                                    );
                                                             if (!clDoc.exists)
                                                               continue;
                                                             if (ClassData.fromJson(
@@ -462,10 +543,51 @@ class DashboardPageState extends State<DashboardPage> {
                                                                 );
                                                           }
                                                         }
+                                                        // Giving a class to this teacher
+                                                        // moves it off whoever had it.
+                                                        for (final releasedId
+                                                            in await classRosterRepository
+                                                                .releaseClassesFromOtherTeachers(
+                                                                  teacherId:
+                                                                      teacherEntry
+                                                                          .key,
+                                                                  classIds: tData
+                                                                      .classIds
+                                                                      .toSet()
+                                                                      .difference(
+                                                                        previousClassIds,
+                                                                      ),
+                                                                  recordedBy: auth
+                                                                      .currentUser
+                                                                      ?.uid,
+                                                                )) {
+                                                          await teachersCache
+                                                              .get(
+                                                                releasedId,
+                                                                bypassCache:
+                                                                    true,
+                                                              );
+                                                        }
+                                                        await classRosterRepository
+                                                            .syncTeacherAssignments(
+                                                              teacherId:
+                                                                  teacherEntry
+                                                                      .key,
+                                                              previousClassIds:
+                                                                  previousClassIds,
+                                                              nextClassIds:
+                                                                  tData.classIds
+                                                                      .toSet(),
+                                                              recordedBy: auth
+                                                                  .currentUser
+                                                                  ?.uid,
+                                                            );
                                                         teachersCache
                                                             .registry[teacherEntry
                                                             .key] = await firestore
-                                                            .collection('users')
+                                                            .collection(
+                                                              'users',
+                                                            )
                                                             .doc(
                                                               teacherEntry.key,
                                                             )
@@ -482,7 +604,9 @@ class DashboardPageState extends State<DashboardPage> {
                                                           context,
                                                         ).showSnackBar(
                                                           SnackBar(
-                                                            content: Text(msg),
+                                                            content: Text(
+                                                              msg,
+                                                            ),
                                                           ),
                                                         );
                                                       }
@@ -494,7 +618,12 @@ class DashboardPageState extends State<DashboardPage> {
                                               FutureBuilderTemplate(
                                                 future: () async {
                                                   final resolvedClasses =
-                                                      <ClassData>[];
+                                                      <
+                                                        ({
+                                                          String id,
+                                                          ClassData data,
+                                                        })
+                                                      >[];
                                                   for (final clId
                                                       in TeacherData.fromJson(
                                                         teacherEntry.value
@@ -512,7 +641,13 @@ class DashboardPageState extends State<DashboardPage> {
                                                       continue;
                                                     }
                                                     resolvedClasses.add(
-                                                      ClassData.fromJson(data),
+                                                      (
+                                                        id: clId,
+                                                        data:
+                                                            ClassData.fromJson(
+                                                              data,
+                                                            ),
+                                                      ),
                                                     );
                                                   }
                                                   return resolvedClasses;
@@ -561,12 +696,13 @@ class DashboardPageState extends State<DashboardPage> {
                                                               children: [
                                                                 Text(
                                                                   classData
+                                                                      .data
                                                                       .name,
                                                                   style: body2,
                                                                 ),
                                                                 const Spacer(),
                                                                 Text(
-                                                                  "${classData.studentIds.length} students",
+                                                                  "${activeStudentCountForClass(classData.id)} students",
                                                                   style: body2.copyWith(
                                                                     color: body2
                                                                         .color!
@@ -635,12 +771,23 @@ class DashboardPageState extends State<DashboardPage> {
                                   clientCaseId = result.caseId;
                                 },
                                 action: () async {
+                                  final idToken = await auth.currentUser
+                                      ?.getIdToken();
+                                  if (idToken == null || idToken.isEmpty) {
+                                    throw StateError(
+                                      'A signed-in administrator is required to register a teacher.',
+                                    );
+                                  }
                                   final res = await makeRequest(
                                     body: jsonEncode({
                                       'op': 'registerTeacher',
                                       'name': tData.name,
                                       'email': tData.email,
                                     }).toJS,
+                                    headers: <String, String>{
+                                      'Content-Type': 'application/json',
+                                      'Authorization': 'Bearer $idToken',
+                                    },
                                   );
                                   serverCaseId = res.armCaseId;
                                   if (!res.ok) {
@@ -729,6 +876,25 @@ class DashboardPageState extends State<DashboardPage> {
                                       .collection('users')
                                       .doc(uid);
                                   await docRef.set(tData.toJson());
+                                  for (final releasedId
+                                      in await classRosterRepository
+                                          .releaseClassesFromOtherTeachers(
+                                            teacherId: uid,
+                                            classIds: tData.classIds.toSet(),
+                                            recordedBy: auth.currentUser?.uid,
+                                          )) {
+                                    await teachersCache.get(
+                                      releasedId,
+                                      bypassCache: true,
+                                    );
+                                  }
+                                  await classRosterRepository
+                                      .syncTeacherAssignments(
+                                        teacherId: uid,
+                                        previousClassIds: const <String>{},
+                                        nextClassIds: tData.classIds.toSet(),
+                                        recordedBy: auth.currentUser?.uid,
+                                      );
                                   teachersCache.registry[docRef.id] =
                                       await docRef.get();
                                 },
@@ -769,6 +935,23 @@ class DashboardPageState extends State<DashboardPage> {
     );
   }
 
+  /// Students on the class roster who have not withdrawn from it.
+  int activeStudentCountForClass(String classId) {
+    final classDocument = classesCache.registry[classId];
+    if (classDocument?.data() == null) return 0;
+    final roster = ClassData.fromJson(
+      classDocument!.data()!,
+    ).studentIds.toSet();
+    return roster.where((studentId) {
+      final studentDocument = studentsCache.registry[studentId];
+      if (studentDocument?.data() == null) return false;
+      return StudentData.fromJson(
+            studentDocument!.data()!,
+          ).withdrawn[classId] !=
+          true;
+    }).length;
+  }
+
   List<Widget> generateSeparateOnboardingForEachClass(
     QueryDocumentSnapshot<JSON> poDoc,
     double width,
@@ -778,11 +961,22 @@ class DashboardPageState extends State<DashboardPage> {
       poDoc.data(),
     );
     for (final tempId in obd.classes) {
+      if (!pendingOnboardingEntryMatchesFilters(
+        student: obd,
+        classTemplateId: tempId,
+        classFilters: pendingClassFilters,
+        levelFilters: pendingLevelFilters,
+      )) {
+        continue;
+      }
       cards.add(
         AxisCard(
+          // Keyed so a card never inherits the teacher picked on a card that
+          // was approved and removed before it.
+          key: ValueKey('pending-onboarding-${poDoc.id}-$tempId'),
           header: obd.studentName,
           width: width,
-          height: 380,
+          height: null,
           child: Padding(
             padding: const EdgeInsets.only(
               left: 30,
@@ -794,18 +988,26 @@ class DashboardPageState extends State<DashboardPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  FutureBuilderTemplate(
-                    future: (() async => ClassTemplate.fromJson(
-                      (await firestore
-                              .collection('templates')
-                              .doc(tempId)
-                              .get())
-                          .data()!,
-                    ))(),
-                    builder: (_, snapshot) => Text(
-                      snapshot.data!.className,
-                      style: heading3,
-                    ),
+                  Row(
+                    children: [
+                      Text(obd.level.label, style: heading3),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FutureBuilderTemplate(
+                          future: (() async => ClassTemplate.fromJson(
+                            (await firestore
+                                    .collection('templates')
+                                    .doc(tempId)
+                                    .get())
+                                .data()!,
+                          ))(),
+                          builder: (_, snapshot) => Text(
+                            snapshot.data!.className,
+                            style: heading3,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   Text(
@@ -863,10 +1065,7 @@ class DashboardPageState extends State<DashboardPage> {
                     height: 60,
                     onPressed: () async {
                       final String msg;
-                      if (assignedTeachers.containsKey(
-                            poDoc.id,
-                          ) &&
-                          assignedTeachers[poDoc.id] != null) {
+                      if (assignedTeachers[poDoc.id]?[tempId] != null) {
                         String? clientCaseId;
                         try {
                           late final String nextMessage;
@@ -892,6 +1091,22 @@ class DashboardPageState extends State<DashboardPage> {
                               clientCaseId = result.caseId;
                             },
                             action: () async {
+                              Future<void> clearPendingSubject() async {
+                                obd.classes.remove(tempId);
+                                final pending = firestore
+                                    .collection('global')
+                                    .doc('state')
+                                    .collection('pendingOnboarding')
+                                    .doc(poDoc.id);
+                                if (obd.classes.isEmpty) {
+                                  await pending.delete();
+                                } else {
+                                  await pending.update({
+                                    'classes': obd.classes,
+                                  });
+                                }
+                              }
+
                               final uid = await onboardStudent(obd);
 
                               final td = TeacherData.fromJson(
@@ -905,6 +1120,48 @@ class DashboardPageState extends State<DashboardPage> {
                                         .get())
                                     .data()!,
                               );
+                              // A repeated or duplicate request must not
+                              // enrol the student in the subject twice, which
+                              // bills them twice and leaves no teacher paid.
+                              final student = StudentData.fromJson(
+                                (await firestore
+                                        .collection('users')
+                                        .doc(uid)
+                                        .get())
+                                    .data()!,
+                              );
+                              String? enrolledClassId;
+                              for (final classId
+                                  in classesCache.registry.keys.toList()) {
+                                final classJson = (await classesCache.get(
+                                  classId,
+                                  bypassCache: true,
+                                )).data();
+                                if (classJson == null) continue;
+                                final enrolledClass = ClassData.fromJson(
+                                  classJson,
+                                );
+                                if (enrolledClass.templateReference == tempId &&
+                                    enrolledClass.studentIds.contains(uid) &&
+                                    student.withdrawn[classId] != true) {
+                                  enrolledClassId = classId;
+                                  break;
+                                }
+                              }
+                              if (enrolledClassId != null) {
+                                if (td.classIds.contains(enrolledClassId)) {
+                                  // Registering again would reset the
+                                  // student's allocated sessions.
+                                  await clearPendingSubject();
+                                  nextMessage =
+                                      '${obd.studentName} is already in this class, so the duplicate request was cleared.';
+                                } else {
+                                  nextMessage =
+                                      '${obd.studentName} is already enrolled in this subject with another teacher. Withdraw them from that class in Term Details before moving them.';
+                                }
+                                return;
+                              }
+
                               bool found = false;
                               for (final clId in td.classIds) {
                                 final clRef = await classesCache.get(clId);
@@ -919,22 +1176,18 @@ class DashboardPageState extends State<DashboardPage> {
                                   clData,
                                 );
                                 if (cd.templateReference == tempId) {
-                                  await clRef.reference.update({
-                                    'students': FieldValue.arrayUnion([uid]),
-                                  });
+                                  await classRosterRepository.registerStudent(
+                                    studentId: uid,
+                                    classId: clId,
+                                  );
                                   await classesCache.get(
                                     clId,
                                     bypassCache: true,
                                   );
-                                  await upsertCurrentTermAllocation(
-                                    classId: clId,
-                                    studentId: uid,
-                                    sessionCount: 0,
+                                  await studentsCache.get(
+                                    uid,
+                                    bypassCache: true,
                                   );
-                                  await firestore
-                                      .collection('users')
-                                      .doc(uid)
-                                      .update({'withdrawn.$clId': false});
 
                                   found = true;
                                   break;
@@ -953,22 +1206,7 @@ class DashboardPageState extends State<DashboardPage> {
                                 return;
                               }
 
-                              obd.classes.remove(tempId);
-                              if (obd.classes.isEmpty) {
-                                await firestore
-                                    .collection('global')
-                                    .doc('state')
-                                    .collection('pendingOnboarding')
-                                    .doc(poDoc.id)
-                                    .delete();
-                              } else {
-                                await firestore
-                                    .collection('global')
-                                    .doc('state')
-                                    .collection('pendingOnboarding')
-                                    .doc(poDoc.id)
-                                    .update({'classes': obd.classes});
-                              }
+                              await clearPendingSubject();
                               nextMessage = 'Student has been onboarded';
                             },
                           );
@@ -1012,3 +1250,12 @@ class DashboardPageState extends State<DashboardPage> {
     return cards;
   }
 }
+
+bool pendingOnboardingEntryMatchesFilters({
+  required OnboardingStudentData student,
+  required String classTemplateId,
+  required Set<String> classFilters,
+  required Set<StudentLevel> levelFilters,
+}) =>
+    (classFilters.isEmpty || classFilters.contains(classTemplateId)) &&
+    (levelFilters.isEmpty || levelFilters.contains(student.level));

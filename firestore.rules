@@ -2,14 +2,198 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // ARM writes are accepted only by LAD_Server's service account. Keep the
-    // legacy access posture for every other top-level collection unchanged.
-    match /{topLevel}/{document=**} {
-      allow read, write: if topLevel != 'armIssues' && topLevel != 'armCases';
+    function signedIn() {
+      return request.auth != null;
     }
 
-    match /global/state/pendingOnboarding/{document=**} {
-      allow read, write: if true;
+    function ownUser() {
+      return signedIn()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        : null;
+    }
+
+    function isAdmin() {
+      return signedIn() && ownUser().role == 'admin';
+    }
+
+    function isStaff() {
+      return signedIn() && ownUser().role in ['teacher', 'admin'];
+    }
+
+    function validPendingOnboarding() {
+      let requiredFields = [
+          'studentContactNo',
+          'studentName',
+          'email',
+          'parentContactNo',
+          'parentName',
+          'school',
+          'address',
+          'postalCode',
+          'subjectCombi',
+          'level',
+          'referralCode',
+          'classes'
+        ];
+      return request.resource.data.keys().hasAll(requiredFields)
+        && request.resource.data.keys().hasOnly(requiredFields)
+        && request.resource.data.studentName is string
+        && request.resource.data.studentName.size() > 0
+        && request.resource.data.studentName.size() <= 200
+        && request.resource.data.studentContactNo is string
+        && request.resource.data.studentContactNo.size() > 0
+        && request.resource.data.studentContactNo.size() <= 50
+        && request.resource.data.email is string
+        && request.resource.data.email.size() > 0
+        && request.resource.data.email.size() <= 320
+        && request.resource.data.parentName is string
+        && request.resource.data.parentName.size() > 0
+        && request.resource.data.parentName.size() <= 200
+        && request.resource.data.parentContactNo is string
+        && request.resource.data.parentContactNo.size() > 0
+        && request.resource.data.parentContactNo.size() <= 50
+        && request.resource.data.school is string
+        && request.resource.data.school.size() > 0
+        && request.resource.data.school.size() <= 200
+        && request.resource.data.address is string
+        && request.resource.data.address.size() > 0
+        && request.resource.data.address.size() <= 500
+        && request.resource.data.postalCode is string
+        && request.resource.data.postalCode.size() > 0
+        && request.resource.data.postalCode.size() <= 20
+        && request.resource.data.subjectCombi is string
+        && request.resource.data.subjectCombi.size() > 0
+        && request.resource.data.subjectCombi.size() <= 500
+        && (request.resource.data.referralCode == null
+          || (request.resource.data.referralCode is string
+            && request.resource.data.referralCode.size() <= 100))
+        && request.resource.data.classes is list
+        && request.resource.data.classes.size() > 0
+        && request.resource.data.classes.size() <= 10
+        && request.resource.data.level in [
+          'Secondary 1',
+          'Secondary 2',
+          'Secondary 3',
+          'Secondary 4',
+          'Secondary 5',
+          'JC1',
+          'JC2',
+          'IB5',
+          'IB6'
+        ];
+    }
+
+    function immutableIssuedInvoiceContent() {
+      return (resource.data.get('issuedAt', null) == null
+          && resource.data.get('issueCount', 0) == 0)
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'invoiceStatus',
+          'statusUpdatedAt',
+          'statusHistory',
+          'lastIssuedAt',
+          'issueCount'
+        ]);
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isStaff());
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /templates/{templateId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /classes/{classId} {
+      allow read: if isStaff();
+      allow create, delete: if isAdmin();
+      // Teachers may record attendance only for classes they teach.
+      allow update: if isAdmin()
+        || (isStaff()
+          && classId in ownUser().get('classes', [])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'attendance'
+          ]));
+    }
+
+    match /global/state/pendingOnboarding/{documentId} {
+      allow create: if validPendingOnboarding();
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /global/archives/invoices/{invoiceId} {
+      allow read, create, delete: if isAdmin();
+      allow update: if isAdmin() && immutableIssuedInvoiceContent();
+    }
+
+    match /global/{documentId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /global/state/allocations/{allocationId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /global/state/nextTermSessionAllocations/{allocationId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /global/state/migrations/{migrationId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    // Invoice mail jobs are written only by the server (with its service
+    // account, which bypasses these rules). Admins read them for reports.
+    match /invoiceMailJobs/{jobId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /invoiceMailJobs/{jobId}/{subcollection}/{documentId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /invoiceMailJobLocks/{kind} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /global/archives/invoiceMailIssues/{issueId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /archives/term_reports/{classId}/{termName} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /classTeacherAssignments/{assignmentId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /classTeacherAssignmentStreams/{streamId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    // ARM uses server credentials, which bypass client rules.
+    match /armIssues/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /armCases/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

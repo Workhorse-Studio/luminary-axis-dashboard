@@ -3,9 +3,18 @@ part of axis_dashboard;
 FirebaseAuth? _authOverride;
 FirebaseAuth? _defaultAuth;
 
-FirebaseAuth get auth => _authOverride ??= _defaultAuth ??= kDebugMode
-    ? (FirebaseAuth.instance..useAuthEmulator('127.0.0.1', 9099))
-    : FirebaseAuth.instance;
+FirebaseAuth get auth =>
+    _authOverride ??= _defaultAuth ??= FirebaseAuth.instance;
+
+/// Points debug builds at the local Auth emulator.
+///
+/// It is awaited before anything signs in: started without waiting, the
+/// debug sign-in could reach production Auth first.
+Future<void> connectDebugAuthEmulator() async {
+  if (kDebugMode && _authOverride == null) {
+    await auth.useAuthEmulator('127.0.0.1', 9099);
+  }
+}
 
 void overrideAuthForTesting(FirebaseAuth instance) {
   _authOverride = instance;

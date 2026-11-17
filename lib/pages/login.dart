@@ -123,42 +123,59 @@ class LoginPage extends StatelessWidget {
         },
 
         actions: [
-          auth_ui.AuthStateChangeAction<auth_ui.SignedIn>((
-            context,
-            state,
-          ) async {
-            final userData = await loadUser();
-            if (userData != null && context.mounted) {
-              final router = Navigator.of(context);
-              if (!await router.maybePop()) {
-                router.pushNamed(Routes.dashboard.slug);
-              }
-            } else if (context.mounted) {
-              await armClient.captureException(
-                error: StateError(
-                  'Authenticated user has no Firestore profile at their Auth UID',
-                ),
-                stackTrace: StackTrace.current,
-                feature: 'authentication',
-                operation: 'load_user_profile',
-                severity: ArmSeverity.serious,
-                category: 'identity',
-                handled: true,
-              );
-              await auth.signOut();
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      'Your account is authenticated but has not been provisioned for Axis Dashboard. Please contact an administrator.',
-                    ),
-                  ),
-                );
-              }
-            }
-          }),
+          auth_ui.AuthStateChangeAction<auth_ui.SignedIn>(
+            (context, _) => _openDashboardOrRejectAccount(context),
+          ),
+          // Registering signs the new account in without a SignedIn event,
+          // so an account nobody has provisioned is turned away here too.
+          auth_ui.AuthStateChangeAction<auth_ui.UserCreated>(
+            (context, _) => _openDashboardOrRejectAccount(context),
+          ),
         ],
       ),
     );
+  }
+}
+
+Future<void> _openDashboardOrRejectAccount(BuildContext context) async {
+  final userData = await loadUser();
+  if (userData != null && context.mounted) {
+    final router = Navigator.of(context);
+    // Go back to the page that sent the user here. Signing out can leave
+    // several login routes stacked (the protected page pushes one too), so
+    // every one is popped; with no page underneath, open the dashboard.
+    var returnsToPage = false;
+    router.popUntil((route) {
+      if (route.settings.name != Routes.login.slug) {
+        returnsToPage = true;
+        return true;
+      }
+      return route.isFirst;
+    });
+    if (!returnsToPage) {
+      router.pushNamedAndRemoveUntil(Routes.dashboard.slug, (_) => false);
+    }
+  } else if (context.mounted) {
+    await armClient.captureException(
+      error: StateError(
+        'Authenticated user has no Firestore profile at their Auth UID',
+      ),
+      stackTrace: StackTrace.current,
+      feature: 'authentication',
+      operation: 'load_user_profile',
+      severity: ArmSeverity.serious,
+      category: 'identity',
+      handled: true,
+    );
+    await auth.signOut();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Your account is authenticated but has not been provisioned for Axis Dashboard. Please contact an administrator.',
+          ),
+        ),
+      );
+    }
   }
 }

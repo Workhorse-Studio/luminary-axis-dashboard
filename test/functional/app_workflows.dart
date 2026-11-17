@@ -1,4 +1,5 @@
 import 'package:axis_dashboard/main.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:firebase_auth_mocks/firebase_auth_mocks.dart';
 import 'package:flutter/material.dart';
@@ -78,7 +79,7 @@ void main({bool useIntegrationBinding = true}) {
         expectNoRenderingErrors('Validation feedback');
         expect(
           find.text(
-            'Ensure no fields are empty, and all questions are answered.',
+            'Select the student level.',
           ),
           findsOneWidget,
         );
@@ -113,6 +114,10 @@ void main({bool useIntegrationBinding = true}) {
         // validation snackbar clear before they press Submit again.
         await tester.pump(const Duration(seconds: 5));
         await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('onboarding-student-level')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('JC1').last);
+        await tester.pumpAndSettle();
         await tester.tap(find.byType(Checkbox).first);
         await tester.pump();
         expectNoRenderingErrors('Class selection');
@@ -146,9 +151,16 @@ void main({bool useIntegrationBinding = true}) {
           pending.docs.single.data(),
           containsPair('classes', ['math-hl']),
         );
+        expect(pending.docs.single.data(), containsPair('level', 'JC1'));
         expect(
           pending.docs.single.data(),
           containsPair('referralCode', 'FRIEND-42'),
+        );
+        expect(
+          OnboardingStudentData.fromJson(
+            pending.docs.single.data(),
+          ).validationError,
+          isNull,
         );
       },
     );
@@ -158,6 +170,7 @@ void main({bool useIntegrationBinding = true}) {
       () async {
         await _seedGlobalState(db);
         const form = OnboardingStudentData(
+          level: StudentLevel.jc1,
           studentContactNo: '81234567',
           studentName: 'Alicia Tan',
           parentContactNo: '98765432',
@@ -171,8 +184,15 @@ void main({bool useIntegrationBinding = true}) {
           classes: ['math-hl'],
         );
 
-        final firstId = await onboardStudent(form);
-        final secondId = await onboardStudent(form);
+        final onboardingTime = DateTime(2026, 5, 14, 10, 30);
+        final firstId = await onboardStudent(
+          form,
+          onboardingTime: onboardingTime,
+        );
+        final secondId = await onboardStudent(
+          form,
+          onboardingTime: DateTime(2026, 6, 1),
+        );
 
         expect(secondId, firstId);
         final students = await db
@@ -184,6 +204,7 @@ void main({bool useIntegrationBinding = true}) {
         expect(student.invoiceIds, [null, null]);
         expect(student.referralCode, 'FRIEND-42');
         expect(student.registrationFeeInvoiced, isFalse);
+        expect(student.onboardedAt, onboardingTime.millisecondsSinceEpoch);
       },
     );
 
@@ -198,6 +219,7 @@ void main({bool useIntegrationBinding = true}) {
           studentId: 'student-1',
           classId: 'class-1',
           initialSessionsCount: 7,
+          effectiveAt: DateTime(2026, 8, 10),
         );
 
         final registeredStudent =
@@ -213,25 +235,29 @@ void main({bool useIntegrationBinding = true}) {
                     .get())
                 .data()!;
         expect(
-          registeredStudent['initialSessionCount'],
-          containsPair('class-1', 7),
-        );
-        expect(
           registeredStudent['withdrawn'],
           containsPair('class-1', false),
         );
         expect(registeredClass['students'], ['student-1']);
         expect(allocation['class-1'], {'student-1': 7});
 
+        final withdrawalAt = DateTime(2026, 8, 20);
         await withdrawStudentFromClass(
           studentId: 'student-1',
           classId: 'class-1',
+          effectiveAt: withdrawalAt,
         );
         final withdrawnStudent =
             (await db.collection('users').doc('student-1').get()).data()!;
         expect(
           withdrawnStudent['withdrawn'],
           containsPair('class-1', true),
+        );
+        expect(
+          (withdrawnStudent['withdrawalMetadata']['class-1']['effectiveAt']
+                  as Timestamp)
+              .toDate(),
+          withdrawalAt,
         );
         expect(
           (await db.collection('classes').doc('class-1').get())
@@ -299,7 +325,7 @@ void main({bool useIntegrationBinding = true}) {
           store.termReports.single['student-1']!['class-1'],
           ['14-5 S1', '14-5 S2', 'X'],
         );
-        final invoice = store.invoicesData.single['student-1']!;
+        final invoice = store.invoicesData.single['student-1']!.single;
         final classEntry = invoice.entries.singleWhere(
           (entry) => entry.desc == 'HL Mathematics',
         );
@@ -342,11 +368,86 @@ void main({bool useIntegrationBinding = true}) {
       },
     );
 
+    test('reconciliation keeps an invoice an admin edited by hand', () async {
+      await _seedGlobalState(db, oneTerm: true);
+      await db.collection('users').doc('student-1').set(_studentJson());
+      await db
+          .collection('classes')
+          .doc('class-1')
+          .set(_classJson(students: ['student-1'], attendance: {}));
+      final allocation = db
+          .collection('global')
+          .doc('state')
+          .collection('allocations')
+          .doc('Term 1');
+      await allocation.set({
+        'class-1': {'student-1': 2},
+      });
+
+      final classes = GenericCache(
+        (id) => db.collection('classes').doc(id).get(),
+      );
+      final students = GenericCache(
+        (id) => db.collection('users').doc(id).get(),
+      );
+      await classes.initAll(collection: db.collection('classes'));
+      await students.initAll(
+        query: db.collection('users').where('role', isEqualTo: 'student'),
+      );
+      final state = GlobalState.fromJson(
+        (await db.collection('global').doc('state').get()).data()!,
+      );
+      final store = StudentAttendanceStore();
+      await store.run(
+        globalState: state,
+        classesCache: classes,
+        studentCache: students,
+      );
+      final invoiceId =
+          store.invoicesData.single['student-1']!.single.invoiceId;
+      final invoice = db
+          .collection('global')
+          .doc('archives')
+          .collection('invoices')
+          .doc(invoiceId);
+      const editedEntries = [
+        {'amt': 60.0, 'desc': 'Adjusted lessons', 'qty': 1, 'rate': 60.0},
+      ];
+      await updateDraftInvoice(invoice, <String, Object?>{
+        'entries': editedEntries,
+        'amtPayable': 60.0,
+        invoiceManuallyEditedAtField: FieldValue.serverTimestamp(),
+      });
+
+      // A later allocation change would normally rewrite the draft.
+      await allocation.set({
+        'class-1': {'student-1': 5},
+      });
+      await students.initAll(
+        query: db.collection('users').where('role', isEqualTo: 'student'),
+        force: true,
+      );
+
+      expect(
+        await store.run(
+          globalState: state,
+          classesCache: classes,
+          studentCache: students,
+        ),
+        0,
+      );
+      final saved = (await invoice.get()).data()!;
+      expect(saved['entries'], editedEntries);
+      expect(saved['amtPayable'], 60.0);
+      expect(invoiceWasManuallyEdited(saved), isTrue);
+    });
+
     test(
       'an onboarded student without class allocations receives one registration invoice',
       () async {
         await _seedGlobalState(db, oneTerm: true);
         const form = OnboardingStudentData(
+          level: StudentLevel.jc1,
           studentContactNo: '81234567',
           studentName: 'Alicia Tan',
           parentContactNo: '98765432',
@@ -359,7 +460,10 @@ void main({bool useIntegrationBinding = true}) {
           referralCode: null,
           classes: [],
         );
-        final studentId = await onboardStudent(form);
+        final studentId = await onboardStudent(
+          form,
+          onboardingTime: DateTime(2026, 5, 14),
+        );
         final classes = GenericCache(
           (id) => db.collection('classes').doc(id).get(),
         );
@@ -383,7 +487,7 @@ void main({bool useIntegrationBinding = true}) {
           ),
           1,
         );
-        final invoice = store.invoicesData.single[studentId]!;
+        final invoice = store.invoicesData.single[studentId]!.single;
         expect(invoice.entries, [
           (
             desc: StudentAttendanceStore.registrationFeeDescription,
@@ -423,10 +527,15 @@ void main({bool useIntegrationBinding = true}) {
     );
 
     test(
-      'the registration fee appears only on the first term invoice',
+      'the registration fee appears only on the onboarding-term invoice',
       () async {
         await _seedGlobalState(db);
-        await db.collection('users').doc('student-1').set(_studentJson());
+        await db
+            .collection('users')
+            .doc('student-1')
+            .set(
+              _studentJson(onboardedAt: DateTime(2026, 8, 1)),
+            );
         await db
             .collection('classes')
             .doc('class-1')
@@ -464,8 +573,8 @@ void main({bool useIntegrationBinding = true}) {
           ),
           2,
         );
-        final firstTermInvoice = store.invoicesData[0]['student-1']!;
-        final secondTermInvoice = store.invoicesData[1]['student-1']!;
+        final firstTermInvoice = store.invoicesData[0]['student-1']!.single;
+        final secondTermInvoice = store.invoicesData[1]['student-1']!.single;
         expect(
           firstTermInvoice.entries
               .where(
@@ -474,22 +583,217 @@ void main({bool useIntegrationBinding = true}) {
                     StudentAttendanceStore.registrationFeeDescription,
               )
               .length,
-          1,
+          0,
         );
-        expect(firstTermInvoice.amtPayable, 145);
+        expect(firstTermInvoice.amtPayable, 95);
         expect(
-          secondTermInvoice.entries.any(
+          secondTermInvoice.entries.where(
             (entry) =>
                 entry.desc == StudentAttendanceStore.registrationFeeDescription,
           ),
-          isFalse,
+          hasLength(1),
         );
-        expect(secondTermInvoice.amtPayable, 95);
+        expect(secondTermInvoice.amtPayable, 145);
         expect(
           StudentData.fromJson(
             (await db.collection('users').doc('student-1').get()).data()!,
           ).registrationFeeInvoiced,
           isTrue,
+        );
+      },
+    );
+
+    test(
+      'refresh moves a legacy registration fee to the onboarding term',
+      () async {
+        await _seedGlobalState(db);
+        final onboardedAt = DateTime(2026, 8, 1).millisecondsSinceEpoch;
+        await db
+            .collection('users')
+            .doc('student-1')
+            .set(
+              _studentJson(
+                  onboardedAt: DateTime.fromMillisecondsSinceEpoch(onboardedAt),
+                )
+                ..['invoiceIds'] = ['wrong-term-invoice', null]
+                ..['registrationFeeInvoiced'] = true,
+            );
+        final wrongInvoice = StudentInvoiceData(
+          invoiceDateFormatted: '01-08-2026',
+          address: '1 Test Street',
+          amtPayable: 50,
+          dueDateFormatted: '08-08-2026',
+          entries: const [
+            (
+              desc: StudentAttendanceStore.registrationFeeDescription,
+              qty: 1,
+              rate: 50,
+              amt: 50,
+            ),
+          ],
+          invoiceId: 'wrong-term-invoice',
+          parentName: 'Grace Tan',
+          studentName: 'Alicia Tan',
+          invoiceStatus: InvoiceStatus.paymentReceived,
+          terms: 'Term 1',
+        );
+        await db
+            .collection('global')
+            .doc('archives')
+            .collection('invoices')
+            .doc(wrongInvoice.invoiceId)
+            .set(wrongInvoice.toJson());
+
+        final classes = GenericCache(
+          (id) => db.collection('classes').doc(id).get(),
+        );
+        final students = GenericCache(
+          (id) => db.collection('users').doc(id).get(),
+        );
+        await classes.initAll(collection: db.collection('classes'));
+        await students.initAll(
+          query: db.collection('users').where('role', isEqualTo: 'student'),
+        );
+        final state = GlobalState.fromJson(
+          (await db.collection('global').doc('state').get()).data()!,
+        );
+        final store = StudentAttendanceStore();
+
+        expect(
+          await store.run(
+            globalState: state,
+            classesCache: classes,
+            studentCache: students,
+          ),
+          2,
+        );
+
+        final student = StudentData.fromJson(
+          (await db.collection('users').doc('student-1').get()).data()!,
+        );
+        expect(student.invoiceIds[0], isNull);
+        expect(student.invoiceIds[1], isNotNull);
+        expect(store.invoicesData[0].containsKey('student-1'), isFalse);
+        expect(
+          store.invoicesData[1]['student-1']!.single.entries.single.desc,
+          StudentAttendanceStore.registrationFeeDescription,
+        );
+        expect(
+          (await db
+                  .collection('global')
+                  .doc('archives')
+                  .collection('invoices')
+                  .doc('wrong-term-invoice')
+                  .get())
+              .exists,
+          isTrue,
+          reason: 'Unlinked historical invoices remain archived for audit',
+        );
+      },
+    );
+
+    test(
+      'sessions allocated on registration are billed on the term draft invoice',
+      () async {
+        await _seedGlobalState(db);
+        final studentJson = _studentJson(onboardedAt: DateTime(2026, 8, 1))
+          ..['invoiceIds'] = [null, 'registration-draft']
+          ..['registrationFeeInvoiced'] = true;
+        await db.collection('users').doc('student-1').set(studentJson);
+        await db.collection('classes').doc('class-1').set(_classJson());
+        final registrationDraft = StudentInvoiceData(
+          invoiceDateFormatted: '01-08-2026',
+          address: '1 Test Street',
+          amtPayable: 50,
+          dueDateFormatted: '08-08-2026',
+          entries: const [
+            (
+              desc: StudentAttendanceStore.registrationFeeDescription,
+              qty: 1,
+              rate: 50,
+              amt: 50,
+            ),
+          ],
+          invoiceId: 'registration-draft',
+          parentName: 'Grace Tan',
+          studentName: 'Alicia Tan',
+          invoiceStatus: InvoiceStatus.pendingBilling,
+          terms: 'Term 2',
+          lifecycle: InvoiceLifecycle.generated(
+            status: InvoiceStatus.pendingBilling,
+            isManual: false,
+            generatedAt: DateTime(2026, 8, 1),
+          ),
+        );
+        await db
+            .collection('global')
+            .doc('archives')
+            .collection('invoices')
+            .doc(registrationDraft.invoiceId)
+            .set({...registrationDraft.toJson(), 'studentId': 'student-1'});
+
+        await registerStudentForClass(
+          studentId: 'student-1',
+          classId: 'class-1',
+          initialSessionsCount: 7,
+          effectiveAt: DateTime(2026, 8, 10),
+        );
+
+        final classes = GenericCache(
+          (id) => db.collection('classes').doc(id).get(),
+        );
+        final students = GenericCache(
+          (id) => db.collection('users').doc(id).get(),
+        );
+        await classes.initAll(collection: db.collection('classes'));
+        await students.initAll(
+          query: db.collection('users').where('role', isEqualTo: 'student'),
+        );
+        final state = GlobalState.fromJson(
+          (await db.collection('global').doc('state').get()).data()!,
+        );
+        final store = StudentAttendanceStore();
+
+        expect(
+          (await db
+                  .collection('global')
+                  .doc('state')
+                  .collection('allocations')
+                  .doc('Term 2')
+                  .get())
+              .data(),
+          {
+            'class-1': {'student-1': 7},
+          },
+        );
+        expect(
+          await store.run(
+            globalState: state,
+            classesCache: classes,
+            studentCache: students,
+          ),
+          1,
+        );
+        final invoices = await db
+            .collection('global')
+            .doc('archives')
+            .collection('invoices')
+            .get();
+        expect(invoices.docs, hasLength(1));
+        final draft = StudentInvoiceData.fromJson(invoices.docs.single.data());
+        expect(draft.invoiceId, 'registration-draft');
+        expect(
+          draft.entries,
+          contains((desc: 'HL Mathematics', qty: 7, rate: 95.0, amt: 665.0)),
+        );
+        expect(
+          await store.run(
+            globalState: state,
+            classesCache: classes,
+            studentCache: students,
+          ),
+          0,
+          reason: 'an unchanged allocation must not rewrite the draft again',
         );
       },
     );
@@ -555,7 +859,7 @@ Future<void> _seedGlobalState(
       );
 }
 
-Map<String, Object?> _studentJson() => const StudentData(
+Map<String, Object?> _studentJson({DateTime? onboardedAt}) => StudentData(
   role: 'student',
   name: 'Alicia Tan',
   email: 'billing@example.com',
@@ -568,6 +872,7 @@ Map<String, Object?> _studentJson() => const StudentData(
   postalCode: '123456',
   school: 'Axis Secondary',
   subjectCombi: 'Physics, Math',
+  onboardedAt: (onboardedAt ?? DateTime(2026, 5, 1)).millisecondsSinceEpoch,
 ).toJson();
 
 Map<String, Object?> _classJson({

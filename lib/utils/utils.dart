@@ -19,6 +19,7 @@ class GenericCache<T> {
     final res = collection != null
         ? (await collection.get()).docs
         : (await query!.get()).docs;
+    if (force) registry.clear();
     for (final item in res) {
       registry[item.id] = item as T;
     }
@@ -46,7 +47,7 @@ Future<void> upsertCurrentTermAllocation({
       .collection('global')
       .doc('state')
       .collection('allocations')
-      .doc(gs.terms[gs.currentTermNum].termName)
+      .doc(gs.terms[gs.effectiveCurrentTermNum].termName)
       .set({
         classId: {studentId: sessionCount},
       }, SetOptions(merge: true));
@@ -54,6 +55,70 @@ Future<void> upsertCurrentTermAllocation({
 
 const _chars = 'AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz1234567890';
 Random _rnd = Random();
+
+const String invoiceIdCharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+final Random _invoiceIdRandom = Random.secure();
+
+/// Generates the human-friendly identifier printed on newly created invoices.
+/// A numeric value written as text by a spreadsheet import, such as
+/// "81234567.0". The trailing decimal is removed; other text is kept as is.
+final RegExp _spreadsheetNumberText = RegExp(r'^(\+?\d[\d\s-]*)\.0+$');
+
+String _plainSpreadsheetText(Object? value) {
+  if (value == null) return '';
+  if (value is num) {
+    return value == value.truncate()
+        ? value.truncate().toString()
+        : value.toString();
+  }
+  final text = value.toString().trim();
+  return _spreadsheetNumberText.firstMatch(text)?.group(1)?.trim() ?? text;
+}
+
+/// Contact numbers are stored as text, never as numbers: a number loses a
+/// leading "+" or zero, and spreadsheet imports turn 81234567 into
+/// "81234567.0". Plain numbers also lose their spaces and dashes, so
+/// "8123 4567" and "81234567" are the same number.
+String normalizeContactNumber(Object? value) {
+  final text = _plainSpreadsheetText(value);
+  return RegExp(r'^\+?[\d\s-]+$').hasMatch(text)
+      ? text.replaceAll(RegExp(r'[\s-]'), '')
+      : text;
+}
+
+/// Postal codes are stored as text. A postal code that arrived as a number
+/// has lost its leading zeros, so it is padded back to Singapore's six digits.
+String normalizePostalCode(Object? value) {
+  final text = _plainSpreadsheetText(value);
+  final wasNumber = value is num || (value is String && text != value.trim());
+  return wasNumber && RegExp(r'^\d{1,5}$').hasMatch(text)
+      ? text.padLeft(6, '0')
+      : text;
+}
+
+String generateInvoiceId({Random? random}) {
+  final source = random ?? _invoiceIdRandom;
+  return String.fromCharCodes(
+    Iterable<int>.generate(
+      6,
+      (_) => invoiceIdCharacters.codeUnitAt(
+        source.nextInt(invoiceIdCharacters.length),
+      ),
+    ),
+  );
+}
+
+/// Reserves an unused six-character invoice document reference.
+Future<DocumentReference<JSON>> newInvoiceDocumentReference(
+  CollectionReference<JSON> invoices, {
+  Random? random,
+}) async {
+  for (var attempt = 0; attempt < 24; attempt++) {
+    final reference = invoices.doc(generateInvoiceId(random: random));
+    if (!(await reference.get()).exists) return reference;
+  }
+  throw StateError('Could not allocate a unique invoice ID.');
+}
 
 Future<
   ({
@@ -285,11 +350,116 @@ int nextAttendanceSessionNumberForDate(
   return maxSession + 1;
 }
 
+/// The attendance keys of [classData] for sessions that were held, i.e. at
+/// least one student attended. All-absent records are not sessions taught.
+Iterable<String> heldAttendanceKeys(ClassData classData) => classData
+    .attendance
+    .entries
+    .where((entry) => entry.value.values.any((status) => status.isPresent))
+    .map((entry) => entry.key);
+
+/// The teacher credited with a session of a class on [day].
+///
+/// It is whoever was assigned the class at the end of that day, so sessions
+/// on the day of a move go to the new teacher. Days before the class's first
+/// recorded assignment go to that first teacher; a class with no history at
+/// all goes to [currentTeacherId].
+String? teacherForClassOn({
+  required List<ClassTeacherAssignment> assignments,
+  required String? currentTeacherId,
+  required DateTime day,
+}) {
+  if (assignments.isEmpty) return currentTeacherId;
+  final endOfDay = DateTime(
+    day.year,
+    day.month,
+    day.day + 1,
+  ).subtract(const Duration(milliseconds: 1));
+  for (final assignment in assignments) {
+    if (assignment.interval.contains(endOfDay)) return assignment.teacherId;
+  }
+  final first = assignments.reduce(
+    (a, b) => a.interval.validFrom.isAfter(b.interval.validFrom) ? b : a,
+  );
+  return endOfDay.isBefore(first.interval.validFrom) ? first.teacherId : null;
+}
+
+/// The held session keys of each class credited to [teacherId], sorted.
+///
+/// Sessions count for whoever taught the class on their date, so moving a
+/// class to another teacher only moves its later sessions.
+Map<String, List<String>> teacherSessionKeysByClass({
+  required String teacherId,
+  required Set<String> currentClassIds,
+  required Map<String, ClassData> classes,
+  required Map<String, List<ClassTeacherAssignment>> assignmentsByClass,
+}) {
+  final result = <String, List<String>>{};
+  for (final MapEntry(key: classId, value: classData) in classes.entries) {
+    final assignments = assignmentsByClass[classId] ?? const [];
+    if (!currentClassIds.contains(classId) &&
+        !assignments.any((a) => a.teacherId == teacherId)) {
+      continue;
+    }
+    final keys = [
+      for (final key in heldAttendanceKeys(classData))
+        if (teacherForClassOn(
+              assignments: assignments,
+              currentTeacherId: currentClassIds.contains(classId)
+                  ? teacherId
+                  : null,
+              day: attendanceKeyToDateTime(key),
+            ) ==
+            teacherId)
+          key,
+    ]..sort(compareAttendanceKeys);
+    if (keys.isNotEmpty || currentClassIds.contains(classId)) {
+      result[classId] = keys;
+    }
+  }
+  return result;
+}
+
+/// Student-session counts for one teacher, matching what they are paid for:
+/// from [teacherPayByLessonStartMonth] on, each lesson credited to them adds
+/// one per student actively enrolled at it, present or not; before that, each
+/// student marked present adds one. Split into the calendar month of [now],
+/// term [termIndex], and all time up to [now] including [priorSessionCount].
+({int month, int term, int allTime}) teacherSessionTotals({
+  required Map<String, List<String>> sessionKeysByClass,
+  required Map<String, ClassData> classes,
+  required GlobalState globalState,
+  required int termIndex,
+  required int priorSessionCount,
+  DateTime? now,
+}) {
+  final today = now ?? DateTime.now();
+  int month = 0, term = 0, allTime = priorSessionCount;
+  for (final MapEntry(key: classId, value: keys)
+      in sessionKeysByClass.entries) {
+    final attendance = classes[classId]?.attendance ?? const {};
+    for (final key in keys) {
+      final day = attendanceKeyToDateTime(key);
+      if (day.isAfter(today)) continue;
+      final present = day.isBefore(teacherPayByLessonStartMonth)
+          ? (attendance[key]?.values ?? const <AttendanceType>[])
+                .where((status) => status.isPresent)
+                .length
+          : attendance[key]?.length ?? 0;
+      if (day.year == today.year && day.month == today.month) month += present;
+      if (monthKeyToTermIndex(globalState, key) == termIndex) term += present;
+      allTime += present;
+    }
+  }
+  return (month: month, term: term, allTime: allTime);
+}
+
 int monthKeyToTermIndex(GlobalState gs, String monthKey) {
   final dt = attendanceKeyToDateTime(monthKey);
   int counter = 0;
   for (final term in gs.terms) {
-    if (term.termEndDate >= dt.millisecondsSinceEpoch) {
+    // A term ends at 00:00 on its end day, so that day is the next term's.
+    if (!term.hasEndDateSet || dt.isBefore(term.endDay)) {
       return counter;
     } else {
       counter += 1;
@@ -298,6 +468,12 @@ int monthKeyToTermIndex(GlobalState gs, String monthKey) {
   return gs.terms.isEmpty
       ? throw Exception('Month key to term index failed')
       : gs.terms.length - 1;
+}
+
+int? timestampToTermIndex(GlobalState gs, int timestamp) {
+  final moment = DateTime.fromMillisecondsSinceEpoch(timestamp);
+  final index = gs.terms.indexWhere((term) => term.containsDay(moment));
+  return index < 0 ? null : index;
 }
 
 List<TermData> rebuildTermsAfterEndDateChange({
@@ -317,8 +493,9 @@ List<TermData> rebuildTermsAfterEndDateChange({
     return newData;
   }
 
+  // The next term starts at the moment this one ends: 00:00 on the end day.
   final int shiftMillis =
-      newEndDateMillis - terms[currentTabIndex + 1].termStartDate + 1000;
+      newEndDateMillis - terms[currentTabIndex + 1].termStartDate;
   if (shiftMillis == 0) {
     newData.addAll(terms.sublist(currentTabIndex + 1));
     return newData;

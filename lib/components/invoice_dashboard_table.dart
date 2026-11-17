@@ -166,15 +166,77 @@ bool invoiceDashboardRowMatchesFilters(
   });
 }
 
+/// The height of one invoice link in a period cell. The row height is derived
+/// from it, so a cell always fits every invoice it lists.
+const double invoiceDashboardEntryHeight = 26;
+
+double invoiceDashboardRowHeight(InvoiceDashboardRow row) {
+  final largestCell = row.invoicesByPeriod.values.fold<int>(
+    0,
+    (largest, entries) => max(largest, entries.length),
+  );
+  // 12 for the cell's vertical padding, plus a little breathing room.
+  return max(68, 16 + largestCell * invoiceDashboardEntryHeight).toDouble();
+}
+
+/// Whole days past the due date in Singapore time (0 until it is overdue).
+/// Uses the same rule as the server's automatic Pending Late Payment change.
+int invoiceOverdueDays(StudentInvoiceData invoice, {DateTime? now}) => max(
+  0,
+  doc.invoiceDaysPastDue(invoice.dueDateFormatted, now ?? DateTime.now()) ?? 0,
+);
+
+String _days(int count) => count == 1 ? '1 day' : '$count days';
+
+/// Where an invoice stands on payment, for its tooltip.
+String invoicePaymentTimingLabel(StudentInvoiceData invoice, {DateTime? now}) {
+  switch (invoice.invoiceStatus) {
+    case InvoiceStatus.pendingBilling:
+      return 'Not sent yet';
+    case InvoiceStatus.paymentReceived:
+      return 'Paid';
+    case InvoiceStatus.archived:
+      return 'Archived';
+    case InvoiceStatus.pendingPayment:
+    case InvoiceStatus.pendingLatePayment:
+      final days = doc.invoiceDaysPastDue(
+        invoice.dueDateFormatted,
+        now ?? DateTime.now(),
+      );
+      if (days == null) return 'Due date unknown';
+      if (days < 0) return 'Due in ${_days(-days)}';
+      if (days == 0) return 'Due today';
+      return 'Overdue by ${_days(days)}';
+  }
+}
+
+String invoiceDashboardTooltip(
+  DisplayedStudentInvoice entry, {
+  DateTime? now,
+}) =>
+    'Invoiced ${DateFormat('dd/MM/yy').format(entry.date)}\n'
+    '${invoicePaymentTimingLabel(entry.invoice, now: now)}';
+
+int compareDisplayedStudentInvoices(
+  DisplayedStudentInvoice left,
+  DisplayedStudentInvoice right,
+) {
+  if (left.isManual != right.isManual) return left.isManual ? 1 : -1;
+  final dateComparison = left.date.compareTo(right.date);
+  if (dateComparison != 0) return dateComparison;
+  return left.invoice.invoiceId.compareTo(right.invoice.invoiceId);
+}
+
 class InvoiceDashboardTable extends StatelessWidget {
   final List<InvoiceDashboardRow> rows;
   final List<InvoiceTablePeriod> periods;
-  final Set<String> selectedRowIds;
+  final ValueNotifier<Set<String>> selectedRowIds;
   final TextEditingController searchController;
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
   final ValueChanged<String> onSearchSubmitted;
   final VoidCallback onClearSearch;
+  final List<Widget> toolbarControls;
   final ValueChanged<bool> onSelectAll;
   final void Function(String rowId, bool selected) onSelectRow;
   final ValueChanged<InvoiceDashboardRow> onNameTap;
@@ -196,6 +258,7 @@ class InvoiceDashboardTable extends StatelessWidget {
     required this.onSearchChanged,
     required this.onSearchSubmitted,
     required this.onClearSearch,
+    this.toolbarControls = const <Widget>[],
     required this.onSelectAll,
     required this.onSelectRow,
     required this.onNameTap,
@@ -207,9 +270,6 @@ class InvoiceDashboardTable extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final allSelected =
-        rows.isNotEmpty && rows.every((row) => selectedRowIds.contains(row.id));
-    final someSelected = rows.any((row) => selectedRowIds.contains(row.id));
     final theme = Theme.of(context);
 
     return DecoratedBox(
@@ -221,36 +281,28 @@ class InvoiceDashboardTable extends StatelessWidget {
       ),
       child: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
-                child: SizedBox(
-                  height: 44,
-                  child: TextField(
-                    key: const ValueKey('invoice-name-search'),
-                    controller: searchController,
-                    onChanged: onSearchChanged,
-                    onSubmitted: onSearchSubmitted,
-                    style: body2,
-                    textInputAction: TextInputAction.search,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: 'Filter table',
-                      hintStyle: body2,
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      suffixIcon: searchQuery.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Clear table filter',
-                              onPressed: onClearSearch,
-                              icon: const Icon(Icons.close, size: 20),
-                            ),
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
+          _InvoiceTableToolbar(
+            controls: toolbarControls,
+            searchField: SizedBox(
+              width: 360,
+              height: 44,
+              child: TextField(
+                key: const ValueKey('invoice-name-search'),
+                controller: searchController,
+                onChanged: onSearchChanged,
+                onSubmitted: onSearchSubmitted,
+                style: body2,
+                textInputAction: TextInputAction.search,
+                decoration: axisInputDecoration(
+                  hintText: 'Filter table',
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: searchQuery.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Clear table filter',
+                          onPressed: onClearSearch,
+                          icon: const Icon(Icons.close, size: 20),
+                        ),
                 ),
               ),
             ),
@@ -278,11 +330,15 @@ class InvoiceDashboardTable extends StatelessWidget {
                         'student-invoice-table-${periods.map((e) => e.key).join('-')}',
                       ),
                       fixedLeftColumns: 1,
-                      minWidth: 510 + periods.length * 164,
+                      // One pixel wider than the fixed columns, which
+                      // DataTable2 requires to lay out without clipping.
+                      minWidth: 510 + periods.length * 180 + 1,
                       columnSpacing: 0,
                       horizontalMargin: 0,
                       headingRowHeight: 48,
                       dataRowHeight: 68,
+                      isVerticalScrollBarVisible: true,
+                      isHorizontalScrollBarVisible: true,
                       dividerThickness: 0.5,
                       showCheckboxColumn: false,
                       border: TableBorder(
@@ -303,14 +359,29 @@ class InvoiceDashboardTable extends StatelessWidget {
                           label: _TableHeaderCell(
                             child: Row(
                               children: [
-                                Checkbox(
-                                  key: const ValueKey('invoice-select-all'),
-                                  value: allSelected
-                                      ? true
-                                      : (someSelected ? null : false),
-                                  tristate: true,
-                                  onChanged: (value) =>
-                                      onSelectAll(value ?? false),
+                                ValueListenableBuilder<Set<String>>(
+                                  valueListenable: selectedRowIds,
+                                  builder: (context, selectedIds, _) {
+                                    final allSelected =
+                                        rows.isNotEmpty &&
+                                        rows.every(
+                                          (row) => selectedIds.contains(row.id),
+                                        );
+                                    final someSelected = rows.any(
+                                      (row) => selectedIds.contains(row.id),
+                                    );
+                                    return Checkbox(
+                                      key: const ValueKey(
+                                        'invoice-select-all',
+                                      ),
+                                      value: allSelected
+                                          ? true
+                                          : (someSelected ? null : false),
+                                      tristate: true,
+                                      onChanged: (value) =>
+                                          onSelectAll(value ?? false),
+                                    );
+                                  },
                                 ),
                                 const SizedBox(width: 4),
                                 const Text('Name'),
@@ -324,7 +395,7 @@ class InvoiceDashboardTable extends StatelessWidget {
                         ),
                         for (final period in periods)
                           DataColumn2(
-                            fixedWidth: 164,
+                            fixedWidth: 180,
                             label: _TableHeaderCell(
                               child: Text(
                                 period.label,
@@ -337,65 +408,94 @@ class InvoiceDashboardTable extends StatelessWidget {
                         for (final row in rows)
                           DataRow2(
                             key: ValueKey('student-invoice-row-${row.id}'),
-                            selected: selectedRowIds.contains(row.id),
+                            specificRowHeight: invoiceDashboardRowHeight(row),
                             cells: [
                               DataCell(
-                                _TableBodyCell(
-                                  color: AxisColors.blackPurple50,
-                                  child: Row(
-                                    children: [
-                                      Checkbox(
-                                        key: ValueKey(
-                                          'invoice-select-${row.id}',
+                                _InvoiceSelectionHighlight(
+                                  rowId: row.id,
+                                  selectedRowIds: selectedRowIds,
+                                  child: _TableBodyCell(
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        ValueListenableBuilder<Set<String>>(
+                                          valueListenable: selectedRowIds,
+                                          builder: (context, selectedIds, _) =>
+                                              Checkbox(
+                                                key: ValueKey(
+                                                  'invoice-select-${row.id}',
+                                                ),
+                                                value: selectedIds.contains(
+                                                  row.id,
+                                                ),
+                                                onChanged: (value) =>
+                                                    onSelectRow(
+                                                      row.id,
+                                                      value ?? false,
+                                                    ),
+                                              ),
                                         ),
-                                        value: selectedRowIds.contains(row.id),
-                                        onChanged: (value) =>
-                                            onSelectRow(row.id, value ?? false),
-                                      ),
-                                      const SizedBox(width: 4),
-                                      Expanded(
-                                        child: InkWell(
-                                          onTap: () => onNameTap(row),
-                                          child: Text(
-                                            row.name,
-                                            style: body2.copyWith(
-                                              color: AxisColors.white50
-                                                  .withValues(alpha: 0.78),
+                                        const SizedBox(width: 4),
+                                        Expanded(
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(
+                                              top: 13,
                                             ),
-                                            overflow: TextOverflow.ellipsis,
+                                            child: InkWell(
+                                              onTap: () => onNameTap(row),
+                                              child: Text(
+                                                row.name,
+                                                style: body2.copyWith(
+                                                  color: AxisColors.white50
+                                                      .withValues(alpha: 0.78),
+                                                ),
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
                               DataCell(
-                                _TableBodyCell(
-                                  child: TextField(
-                                    key: ValueKey('student-remarks-${row.id}'),
-                                    controller: remarksControllerFor(row),
-                                    onChanged: (value) =>
-                                        onRemarksChanged(row, value),
-                                    style: body2.copyWith(fontSize: 14),
-                                    maxLines: 1,
-                                    decoration: InputDecoration(
-                                      isDense: true,
-                                      hintText: 'Add remark',
-                                      hintStyle: body2.copyWith(fontSize: 14),
-                                      border: InputBorder.none,
+                                _InvoiceSelectionHighlight(
+                                  rowId: row.id,
+                                  selectedRowIds: selectedRowIds,
+                                  child: _TableBodyCell(
+                                    child: TextField(
+                                      key: ValueKey(
+                                        'student-remarks-${row.id}',
+                                      ),
+                                      controller: remarksControllerFor(row),
+                                      onChanged: (value) =>
+                                          onRemarksChanged(row, value),
+                                      style: caption,
+                                      maxLines: 1,
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        hintText: 'Add remark',
+                                        hintStyle: caption,
+                                        border: InputBorder.none,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
                               for (final period in periods)
                                 DataCell(
-                                  _InvoicePeriodCell(
-                                    entries:
-                                        row.invoicesByPeriod[period.key] ??
-                                        const <DisplayedStudentInvoice>[],
-                                    onTap: (invoice) =>
-                                        onInvoiceTap(row, invoice),
+                                  _InvoiceSelectionHighlight(
+                                    rowId: row.id,
+                                    selectedRowIds: selectedRowIds,
+                                    child: _InvoicePeriodCell(
+                                      entries:
+                                          row.invoicesByPeriod[period.key] ??
+                                          const <DisplayedStudentInvoice>[],
+                                      onTap: (invoice) =>
+                                          onInvoiceTap(row, invoice),
+                                    ),
                                   ),
                                 ),
                             ],
@@ -408,6 +508,64 @@ class InvoiceDashboardTable extends StatelessWidget {
       ),
     );
   }
+}
+
+class _InvoiceTableToolbar extends StatelessWidget {
+  final List<Widget> controls;
+  final Widget searchField;
+
+  const _InvoiceTableToolbar({
+    required this.controls,
+    required this.searchField,
+  });
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: 76,
+    child: SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      child: Row(
+        key: const ValueKey('invoice-table-toolbar'),
+        children: [
+          for (var index = 0; index < controls.length; index++) ...[
+            if (index > 0) const SizedBox(width: 12),
+            controls[index],
+          ],
+          if (controls.isNotEmpty) const SizedBox(width: 24),
+          searchField,
+        ],
+      ),
+    ),
+  );
+}
+
+class _InvoiceSelectionHighlight extends StatelessWidget {
+  final String rowId;
+  final ValueNotifier<Set<String>> selectedRowIds;
+  final Widget child;
+
+  const _InvoiceSelectionHighlight({
+    required this.rowId,
+    required this.selectedRowIds,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<Set<String>>(
+    valueListenable: selectedRowIds,
+    child: child,
+    builder: (context, selectedIds, child) => Semantics(
+      selected: selectedIds.contains(rowId),
+      child: ColoredBox(
+        key: ValueKey('invoice-row-highlight-$rowId'),
+        color: selectedIds.contains(rowId)
+            ? AxisColors.lilacPurple50.withValues(alpha: 0.14)
+            : Colors.transparent,
+        child: child!,
+      ),
+    ),
+  );
 }
 
 class _TableHeaderCell extends StatelessWidget {
@@ -431,17 +589,13 @@ class _TableHeaderCell extends StatelessWidget {
 
 class _TableBodyCell extends StatelessWidget {
   final Widget child;
-  final Color? color;
-  const _TableBodyCell({required this.child, this.color});
+  const _TableBodyCell({required this.child});
 
   @override
   Widget build(BuildContext context) => SizedBox.expand(
-    child: ColoredBox(
-      color: color ?? Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: child,
-      ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: child,
     ),
   );
 }
@@ -454,81 +608,73 @@ class _InvoicePeriodCell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final backgroundColor = _invoiceCellColor(entries);
+    final orderedEntries = entries.toList()
+      ..sort(compareDisplayedStudentInvoices);
     return SizedBox.expand(
-      child: ColoredBox(
-        color: backgroundColor,
-        child: entries.isEmpty
-            ? const SizedBox.shrink()
-            : SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (final entry in entries)
-                      InkWell(
-                        key: ValueKey(
-                          'open-invoice-${entry.invoice.invoiceId}',
-                        ),
-                        onTap: () => onTap(entry),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (entry.isManual) ...[
-                                const Icon(
-                                  Icons.description_outlined,
-                                  size: 14,
-                                ),
-                                const SizedBox(width: 5),
-                              ],
-                              Flexible(
-                                child: Text(
-                                  '\$${entry.invoice.amtPayable.toStringAsFixed(2)}',
-                                  style: body2.copyWith(
-                                    color: _invoiceStatusForeground(
-                                      entry.invoice.invoiceStatus,
+      child: orderedEntries.isEmpty
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 6,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final entry in orderedEntries)
+                    TooltipVisibility(
+                      visible: true,
+                      child: Tooltip(
+                        message: invoiceDashboardTooltip(entry),
+                        waitDuration: const Duration(milliseconds: 150),
+                        showDuration: const Duration(seconds: 5),
+                        child: InkWell(
+                          key: ValueKey(
+                            'open-invoice-${entry.invoice.invoiceId}',
+                          ),
+                          onTap: () => onTap(entry),
+                          child: SizedBox(
+                            height: invoiceDashboardEntryHeight,
+                            child: Builder(
+                              builder: (context) {
+                                final labelColor = _invoiceStatusForeground(
+                                  entry.invoice.invoiceStatus,
+                                );
+                                return Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (entry.isManual) ...[
+                                      Icon(
+                                        Icons.description_outlined,
+                                        size: 14,
+                                        color: labelColor.withValues(
+                                          alpha: 0.5,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                    ],
+                                    Text(
+                                      '\$${entry.invoice.amtPayable.toStringAsFixed(2)}',
+                                      style: body2.copyWith(
+                                        color: labelColor,
+                                        decoration: TextDecoration.underline,
+                                        decorationColor: labelColor,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
-                                    decoration: TextDecoration.underline,
-                                    decorationColor: _invoiceStatusForeground(
-                                      entry.invoice.invoiceStatus,
-                                    ),
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
+                                  ],
+                                );
+                              },
+                            ),
                           ),
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
-      ),
+            ),
     );
   }
-}
-
-Color _invoiceCellColor(List<DisplayedStudentInvoice> entries) {
-  if (entries.isEmpty) {
-    return AxisColors.blackPurple20.withValues(alpha: 0.12);
-  }
-  final statuses = entries.map((entry) => entry.invoice.invoiceStatus).toSet();
-  if (statuses.contains(InvoiceStatus.pendingLatePayment)) {
-    return Colors.red.withValues(alpha: 0.18);
-  }
-  if (statuses.contains(InvoiceStatus.pendingPayment)) {
-    return Colors.amber.withValues(alpha: 0.18);
-  }
-  if (statuses.contains(InvoiceStatus.pendingBilling)) {
-    return Colors.blue.withValues(alpha: 0.16);
-  }
-  return Colors.green.withValues(alpha: 0.16);
 }
 
 Color _invoiceStatusForeground(InvoiceStatus status) => switch (status) {
@@ -536,6 +682,7 @@ Color _invoiceStatusForeground(InvoiceStatus status) => switch (status) {
   InvoiceStatus.pendingPayment => Colors.amberAccent,
   InvoiceStatus.pendingLatePayment => Colors.redAccent,
   InvoiceStatus.paymentReceived => Colors.greenAccent,
+  InvoiceStatus.archived => Colors.white38,
 };
 
 class InvoiceFilterDialog extends StatefulWidget {
@@ -554,88 +701,93 @@ class _InvoiceFilterDialogState extends State<InvoiceFilterDialog> {
   @override
   Widget build(BuildContext context) {
     final options = widget.options[property] ?? const <(String, String)>[];
-    return AlertDialog(
-      key: const ValueKey('invoice-filter-dialog'),
-      backgroundColor: AxisColors.blackPurple30,
-      title: Text('Add filter', style: heading2),
-      content: SizedBox(
-        width: 480,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            DropdownButtonFormField<InvoiceFilterProperty>(
-              key: const ValueKey('invoice-filter-property'),
-              initialValue: property,
-              dropdownColor: AxisColors.blackPurple30,
-              style: body2,
-              decoration: const InputDecoration(
-                labelText: 'Property',
-                border: OutlineInputBorder(),
-              ),
-              items: [
-                for (final item in InvoiceFilterProperty.values)
-                  DropdownMenuItem(value: item, child: Text(item.label)),
-              ],
-              onChanged: (newProperty) {
-                if (newProperty == null) return;
-                setState(() {
-                  property = newProperty;
-                  values.clear();
-                });
-              },
-            ),
-            const SizedBox(height: 16),
-            Text('Values', style: heading3),
-            const SizedBox(height: 8),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 300),
-              child: options.isEmpty
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 24),
-                      child: Text('No values are available.', style: body2),
-                    )
-                  : ListView(
-                      shrinkWrap: true,
-                      children: [
-                        for (final option in options)
-                          CheckboxListTile(
-                            key: ValueKey(
-                              'invoice-filter-value-${property.name}-${option.$2}',
-                            ),
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(option.$1, style: body2),
-                            value: values.contains(option.$2),
-                            onChanged: (selected) => setState(() {
-                              if (selected ?? false) {
-                                values.add(option.$2);
-                              } else {
-                                values.remove(option.$2);
-                              }
-                            }),
-                          ),
-                      ],
-                    ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          key: const ValueKey('invoice-filter-done'),
-          onPressed: values.isEmpty
-              ? null
-              : () => Navigator.of(context).pop(
-                  InvoiceViewFilter(property: property, values: Set.of(values)),
+    return AxisControlTheme(
+      child: AlertDialog(
+        key: const ValueKey('invoice-filter-dialog'),
+        backgroundColor: AxisColors.blackPurple30,
+        title: Text('Add filter', style: heading2),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<InvoiceFilterProperty>(
+                key: const ValueKey('invoice-filter-property'),
+                initialValue: property,
+                dropdownColor: AxisColors.blackPurple30,
+                style: body2,
+                decoration: axisInputDecoration(
+                  labelText: 'Property',
                 ),
-          child: const Text('Done'),
+                items: [
+                  for (final item in InvoiceFilterProperty.values)
+                    DropdownMenuItem(value: item, child: Text(item.label)),
+                ],
+                onChanged: (newProperty) {
+                  if (newProperty == null) return;
+                  setState(() {
+                    property = newProperty;
+                    values.clear();
+                  });
+                },
+              ),
+              const SizedBox(height: 16),
+              Text('Values', style: heading3),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 300),
+                child: options.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 24),
+                        child: Text('No values are available.', style: body2),
+                      )
+                    : ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final option in options)
+                            CheckboxListTile(
+                              key: ValueKey(
+                                'invoice-filter-value-${property.name}-${option.$2}',
+                              ),
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(option.$1, style: body2),
+                              value: values.contains(option.$2),
+                              onChanged: (selected) => setState(() {
+                                if (selected ?? false) {
+                                  values.add(option.$2);
+                                } else {
+                                  values.remove(option.$2);
+                                }
+                              }),
+                            ),
+                        ],
+                      ),
+              ),
+            ],
+          ),
         ),
-      ],
+        actions: [
+          AxisButton.text(
+            label: 'Cancel',
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+          AxisButton.text(
+            key: const ValueKey('invoice-filter-done'),
+            label: 'Done',
+            isHighlighted: true,
+            onPressed: values.isEmpty
+                ? null
+                : () => Navigator.of(context).pop(
+                    InvoiceViewFilter(
+                      property: property,
+                      values: Set.of(values),
+                    ),
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -676,43 +828,45 @@ class _InvoiceDateTimeRangeDialogState
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    key: const ValueKey('invoice-date-range-dialog'),
-    backgroundColor: AxisColors.blackPurple30,
-    title: Text('Choose date and time range', style: heading2),
-    content: SizedBox(
-      width: 540,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildField('Start', startController, isStart: true),
-          const SizedBox(height: 16),
-          _buildField('End', endController, isStart: false),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              error ?? 'Use yyyy-MM-dd HH:mm:ss for second-level precision.',
-              style: body2.copyWith(
-                color: error == null ? body2.color : Colors.redAccent,
-                fontSize: 13,
+  Widget build(BuildContext context) => AxisControlTheme(
+    child: AlertDialog(
+      key: const ValueKey('invoice-date-range-dialog'),
+      backgroundColor: AxisColors.blackPurple30,
+      title: Text('Choose date and time range', style: heading2),
+      content: SizedBox(
+        width: 540,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildField('Start', startController, isStart: true),
+            const SizedBox(height: 16),
+            _buildField('End', endController, isStart: false),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                error ?? 'Use yyyy-MM-dd HH:mm:ss for second-level precision.',
+                style: caption.copyWith(
+                  color: error == null ? body2.color : Colors.redAccent,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
+      actions: [
+        AxisButton.text(
+          label: 'Cancel',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        AxisButton.text(
+          key: const ValueKey('invoice-date-range-apply'),
+          label: 'Apply',
+          isHighlighted: true,
+          onPressed: _apply,
+        ),
+      ],
     ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.of(context).pop(),
-        child: const Text('Cancel'),
-      ),
-      FilledButton(
-        key: const ValueKey('invoice-date-range-apply'),
-        onPressed: _apply,
-        child: const Text('Apply'),
-      ),
-    ],
   );
 
   Widget _buildField(
@@ -723,9 +877,8 @@ class _InvoiceDateTimeRangeDialogState
     key: ValueKey('invoice-${isStart ? 'start' : 'end'}-date-time'),
     controller: controller,
     style: body2,
-    decoration: InputDecoration(
+    decoration: axisInputDecoration(
       labelText: label,
-      border: const OutlineInputBorder(),
       suffixIcon: IconButton(
         tooltip: 'Choose $label date and time',
         icon: const Icon(Icons.calendar_month_outlined),

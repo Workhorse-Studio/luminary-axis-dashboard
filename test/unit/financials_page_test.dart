@@ -41,9 +41,9 @@ void main() {
     });
   });
 
-  group('calculatePaidFinancialData', () {
-    test('adds post-baseline fulfilled inflows and ignores outflows', () {
-      final result = calculatePaidFinancialData(<JSON>[
+  group('calculateMetricsData', () {
+    test('aggregates cash flow and every receivable status', () {
+      final result = calculateMetricsData(<JSON>[
         _invoice(
           type: 'student',
           status: InvoiceStatus.paymentReceived,
@@ -71,14 +71,20 @@ void main() {
       ], year: 2026);
 
       expect(result.ytdInflows, financialRevenueBaseline2026 + 250);
-      expect(result.ytdOutflows, 0);
-      expect(result.ytdNetCashFlow, financialRevenueBaseline2026 + 250);
+      expect(result.ytdOutflows, 80.5);
+      expect(
+        result.ytdNetCashFlow,
+        financialRevenueBaseline2026 + 250 - 80.5,
+      );
+      expect(result.invoiceMetrics.paid, 250);
+      expect(result.invoiceMetrics.pending, 999);
+      expect(result.invoiceMetrics.overdue, 0);
       expect(result.monthlyData, hasLength(2));
       expect(result.monthlyData.first.month, 7);
       expect(result.monthlyData.first.inflows, financialRevenueBaseline2026);
       expect(result.monthlyData.last.month, 8);
       expect(result.monthlyData.last.inflows, 250);
-      expect(result.monthlyData.last.outflows, 0);
+      expect(result.monthlyData.last.outflows, 80.5);
       expect(result.yearlyData.map((item) => item.year), [2025, 2026]);
       expect(
         result.yearlyData.last.inflows,
@@ -86,8 +92,61 @@ void main() {
       );
     });
 
+    test('leaves archived invoices out of every financial metric', () {
+      final withoutArchived = calculateMetricsData(<JSON>[
+        _invoice(
+          type: 'student',
+          status: InvoiceStatus.paymentReceived,
+          date: '06-08-2026',
+          amount: 250,
+        ),
+        _invoice(
+          type: 'student',
+          status: InvoiceStatus.pendingBilling,
+          date: '07-08-2026',
+          amount: 500,
+        ),
+      ], year: 2026);
+
+      final withArchived = calculateMetricsData(<JSON>[
+        _invoice(
+          type: 'student',
+          status: InvoiceStatus.paymentReceived,
+          date: '06-08-2026',
+          amount: 250,
+        ),
+        _invoice(
+          type: 'student',
+          status: InvoiceStatus.pendingBilling,
+          date: '07-08-2026',
+          amount: 500,
+        ),
+        _invoice(
+          type: 'student',
+          status: InvoiceStatus.archived,
+          date: '08-08-2026',
+          amount: 9999,
+        ),
+        _invoice(
+          type: 'teacher',
+          status: InvoiceStatus.archived,
+          date: '09-08-2026',
+          amount: 8888,
+        ),
+      ], year: 2026);
+
+      expect(withArchived.ytdInflows, withoutArchived.ytdInflows);
+      expect(withArchived.ytdOutflows, withoutArchived.ytdOutflows);
+      expect(
+        withArchived.invoiceMetrics.values,
+        withoutArchived.invoiceMetrics.values,
+      );
+      expect(withArchived.invoiceMetrics.paid, 250);
+      expect(withArchived.invoiceMetrics.pendingBilling, 500);
+    });
+
     test('keeps the 30 July baseline from double-counting old invoices', () {
-      final result = calculatePaidFinancialData(<JSON>[
+      final result = calculateMetricsData(<JSON>[
         <String, Object?>{
           'invoiceStatus': InvoiceStatus.paymentReceived.name,
           'invoiceDate': Timestamp.fromDate(DateTime(2026, 2, 3)),
@@ -116,7 +175,7 @@ void main() {
   });
 
   test(
-    'paid financial stream refreshes when an invoice becomes paid',
+    'metrics stream refreshes when an invoice status changes',
     () async {
       final database = FakeFirebaseFirestore();
       const year = 2026;
@@ -156,14 +215,15 @@ void main() {
           );
 
       final iterator = StreamIterator<FinancialData>(
-        watchPaidFinancialData(database: database, year: year),
+        watchMetricsData(database: database, year: year),
       );
       expect(await iterator.moveNext(), isTrue);
       expect(
         iterator.current.ytdInflows,
         financialRevenueBaseline2026 + 100,
       );
-      expect(iterator.current.ytdOutflows, 0);
+      expect(iterator.current.ytdOutflows, 40);
+      expect(iterator.current.invoiceMetrics.pending, 900);
 
       await invoices.doc('student-pending').update(<String, Object?>{
         'invoiceStatus': InvoiceStatus.paymentReceived.name,
@@ -173,16 +233,18 @@ void main() {
         iterator.current.ytdInflows,
         financialRevenueBaseline2026 + 1000,
       );
-      expect(iterator.current.ytdOutflows, 0);
+      expect(iterator.current.ytdOutflows, 40);
+      expect(iterator.current.invoiceMetrics.pending, 0);
+      expect(iterator.current.invoiceMetrics.paid, 1000);
       expect(
         iterator.current.ytdNetCashFlow,
-        financialRevenueBaseline2026 + 1000,
+        financialRevenueBaseline2026 + 960,
       );
       await iterator.cancel();
     },
   );
 
-  testWidgets('financial KPI cards label paid cash movement clearly', (
+  testWidgets('metrics KPI cards include cash flow and invoice statuses', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1200, 300));
@@ -191,7 +253,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: FinancialKpiCards(
+          body: MetricsKpiCards(
             financialData: FinancialData(
               ytdInflows: 1000,
               ytdOutflows: 40,
@@ -202,45 +264,49 @@ void main() {
       ),
     );
 
-    expect(find.text('YTD Paid Inflows'), findsOneWidget);
-    expect(find.text('YTD Paid Outflows'), findsOneWidget);
-    expect(find.text('YTD Net Cash Flow'), findsOneWidget);
+    expect(find.text('Paid Revenue'), findsOneWidget);
+    expect(find.text('Paid Payouts'), findsOneWidget);
+    expect(find.text('Net Cash Flow'), findsOneWidget);
+    expect(find.text('Pending Payment'), findsOneWidget);
+    expect(find.text('Overdue'), findsOneWidget);
     expect(find.text(r'$1000.00'), findsOneWidget);
     expect(find.text(r'$40.00'), findsOneWidget);
     expect(find.text(r'$960.00'), findsOneWidget);
   });
 
-  testWidgets('financial KPI cards stack without overflowing on narrow views', (
+  testWidgets('metric cards reflow without overflowing on narrow views', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(600, 600));
+    await tester.binding.setSurfaceSize(const Size(600, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: FinancialKpiCards(
-            financialData: FinancialData(
-              ytdInflows: 1000,
-              ytdOutflows: 0,
-              monthlyData: const <MonthlyFinancials>[],
+          body: SingleChildScrollView(
+            child: MetricsKpiCards(
+              financialData: FinancialData(
+                ytdInflows: 1000,
+                ytdOutflows: 0,
+                monthlyData: const <MonthlyFinancials>[],
+              ),
             ),
           ),
         ),
       ),
     );
 
-    expect(find.byType(AxisCard), findsNWidgets(3));
+    expect(find.byType(AxisCard), findsNWidgets(7));
     expect(tester.takeException(), isNull);
     for (final card in find.byType(AxisCard).evaluate()) {
-      expect(tester.getSize(find.byWidget(card.widget)).width, 600);
+      expect(tester.getSize(find.byWidget(card.widget)).width, lessThan(360));
     }
   });
 
   testWidgets('charts fill the viewport, scroll, and switch breakdowns', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(720, 1300));
+    await tester.binding.setSurfaceSize(const Size(720, 2200));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final july = MonthlyFinancials(7)
       ..inflows = financialRevenueBaseline2026
@@ -254,12 +320,21 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: FinancialsCharts(
+          body: MetricsCharts(
             financialData: FinancialData(
               ytdInflows: financialRevenueBaseline2026 + 1200,
               ytdOutflows: 0,
               monthlyData: <MonthlyFinancials>[july, august],
               yearlyData: <YearlyFinancials>[year2025, year2026],
+              monthlyInvoiceMetrics: <MonthlyInvoiceMetrics>[
+                MonthlyInvoiceMetrics(
+                  8,
+                  InvoiceStatusTotals()
+                    ..paid = 1200
+                    ..pending = 300
+                    ..overdue = 75,
+                ),
+              ],
             ),
           ),
         ),
@@ -269,6 +344,12 @@ void main() {
     expect(
       tester
           .getSize(find.byKey(const ValueKey('financial-bar-chart-panel')))
+          .width,
+      720,
+    );
+    expect(
+      tester
+          .getSize(find.byKey(const ValueKey('invoice-status-chart-panel')))
           .width,
       720,
     );
@@ -309,7 +390,20 @@ void main() {
           .selected,
       isTrue,
     );
+    expect(
+      tester
+          .widget<ChoiceChip>(
+            find.byKey(const ValueKey('invoice-status-monthly')),
+          )
+          .selected,
+      isTrue,
+    );
     expect(tester.takeException(), isNull);
+  });
+
+  test('Metrics route uses the new label and URL slug', () {
+    expect(Routes.metrics.label, 'Metrics');
+    expect(Routes.metrics.slug, '/metrics');
   });
 }
 

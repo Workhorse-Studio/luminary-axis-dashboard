@@ -9,6 +9,13 @@ class GlobalState extends JSONSerialisable {
     required this.currentTermNum,
   });
 
+  int currentTermIndexAt(DateTime instant) {
+    final index = terms.indexWhere((term) => term.containsDay(instant));
+    return index < 0 ? currentTermNum : index;
+  }
+
+  int get effectiveCurrentTermNum => currentTermIndexAt(DateTime.now());
+
   GlobalState.fromJson(JSON json)
     : currentTermNum = json['currentTermNum'] as int,
       terms = (json['terms'] as List)

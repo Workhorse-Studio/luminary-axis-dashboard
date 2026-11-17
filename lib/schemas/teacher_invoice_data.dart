@@ -12,8 +12,9 @@ class TeacherInvoiceData extends JSONSerialisable {
   final String dueDateFormatted;
   final InvoiceStatus invoiceStatus;
   final List<InvoiceEntry> entries;
+  final InvoiceLifecycle lifecycle;
 
-  const TeacherInvoiceData({
+  TeacherInvoiceData({
     required this.invoiceDateFormatted,
     required this.amtDue,
     required this.dueDateFormatted,
@@ -24,7 +25,17 @@ class TeacherInvoiceData extends JSONSerialisable {
     required this.agencyContact,
     required this.agencyEmail,
     required this.agencyAddress,
-  }) : invoiceType = 'teacher';
+    InvoiceLifecycle? lifecycle,
+  }) : invoiceType = 'teacher',
+       lifecycle =
+           lifecycle ??
+           InvoiceLifecycle.generated(
+             status: invoiceStatus,
+             isManual: false,
+             generatedAt: parseInvoiceLifecycleFormattedDate(
+               invoiceDateFormatted,
+             ),
+           );
 
   TeacherInvoiceData.fromJson(JSON json)
     : invoiceType = (json['invoiceType'] as String?) ?? 'teacher',
@@ -38,6 +49,15 @@ class TeacherInvoiceData extends JSONSerialisable {
       dueDateFormatted = (json['dueDateFormatted'] as String?) ?? '',
       invoiceStatus = InvoiceStatus.fromJson(
         (json['invoiceStatus'] as String?) ?? InvoiceStatus.pendingBilling.name,
+      ),
+      lifecycle = InvoiceLifecycle.fromJson(
+        json,
+        fallbackStatus: InvoiceStatus.fromJson(
+          (json['invoiceStatus'] as String?) ??
+              InvoiceStatus.pendingBilling.name,
+        ),
+        fallbackFormattedDate: (json['invoiceDateFormatted'] as String?) ?? '',
+        fallbackIsManual: false,
       ),
       entries = ((json['entries'] as List?) ?? const [])
           .map((e) => e as Map)
@@ -65,6 +85,7 @@ class TeacherInvoiceData extends JSONSerialisable {
         agencyContact: teacherData.agencyContact,
         agencyEmail: teacherData.agencyEmail,
         agencyAddress: teacherData.agencyAddress,
+        lifecycle: lifecycle,
       );
 
   @override
@@ -79,6 +100,7 @@ class TeacherInvoiceData extends JSONSerialisable {
     'invoiceDateFormatted': invoiceDateFormatted,
     'dueDateFormatted': dueDateFormatted,
     'invoiceStatus': invoiceStatus.name,
+    ...lifecycle.toJson(),
     'entries': entries
         .map(
           (e) => {

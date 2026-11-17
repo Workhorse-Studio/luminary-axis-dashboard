@@ -6,19 +6,22 @@ import 'dart:js_interop';
 import 'dart:math';
 
 import 'package:arm_tooling/arm_tooling.dart';
+import 'package:axis_invoice_document/axis_invoice_document.dart' as doc;
+import 'package:citadel_conduit_sdk/citadel_conduit_sdk.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf_maker/pdf_maker.dart' as m;
 import 'package:web/web.dart' as web;
 import 'package:data_table_2/data_table_2.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_ui_auth/firebase_ui_auth.dart' as auth_ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, rootBundle;
 import 'package:flutter_neumorphic_plus/flutter_neumorphic.dart';
-import 'package:flutter_to_pdf/export_frame.dart' as pdf;
 import 'package:http/http.dart' as http;
 import 'options.dart';
 import 'utils/financial_chart_scale.dart';
@@ -30,6 +33,7 @@ part './pages/teachers.dart';
 part './pages/login.dart';
 part './pages/invoicing.dart';
 part './pages/invoice_mail_tracking.dart';
+part './pages/invoice_mail_reports.dart';
 part './pages/student_details.dart';
 part './pages/term_details.dart';
 part './pages/onboarding_page.dart';
@@ -49,6 +53,8 @@ part './components/invoice.dart';
 part './components/editable_invoice_dialog.dart';
 part './components/manual_invoice_dialog.dart';
 part './components/invoice_dashboard_table.dart';
+part './components/invoice_send_confirmation_dialog.dart';
+part './operations/invoice_mail_jobs.dart';
 part './components/term_report_widget.dart';
 
 part './design_system/colors.dart';
@@ -67,20 +73,26 @@ part './schemas/global_state.dart';
 part './schemas/onboarding_student_data.dart';
 part './schemas/term_allocation.dart';
 part './schemas/term_data.dart';
+part './domain/models/temporal_billing.dart';
 part './schemas/invoice_entry.dart';
 part './schemas/invoice_status.dart';
+part './schemas/invoice_lifecycle.dart';
 part './schemas/student_invoice_data.dart';
 part './schemas/teacher_invoice_data.dart';
 part './schemas/class_template.dart';
 
 part './operations/compute_student_attendance.dart';
+part './operations/session_balance.dart';
 part './operations/generate_term_report.dart';
 part './operations/calculate_teacher_payout.dart';
 part './operations/onboard_student.dart';
 part './operations/register_class.dart';
 part './operations/withdraw_class.dart';
-part './operations/reset_term_reports.dart';
 part './operations/load_user.dart';
+part './operations/invoice_dispatch.dart';
+part './operations/teacher_pay.dart';
+
+part './data/repositories/class_roster_repository.dart';
 
 part './utils/utils.dart';
 
@@ -88,6 +100,7 @@ part './firebase/firestore.dart';
 part './firebase/auth.dart';
 part './arm/arm.dart';
 part './arm/arm_server_intake_sink.dart';
+part './conduit/conduit.dart';
 
 late String role = '';
 bool isAdmin = false;
@@ -103,7 +116,8 @@ void main() async {
     body: () async {
       try {
         firestore;
-        auth;
+        await connectDebugAuthEmulator();
+        await initializeConduit();
         armClient.addBreadcrumb(
           'Firebase services initialized',
           category: 'startup',
@@ -115,6 +129,7 @@ void main() async {
             password: 'admin123',
           );
           isAdmin = true;
+          identifyConduitUser(auth.currentUser);
           armClient.addBreadcrumb(
             'Signed into debug admin account',
             category: 'auth',
@@ -188,9 +203,9 @@ enum Routes {
     [],
     Icons.code,
   ),
-  financials(
-    '/financials',
-    'Financials',
+  metrics(
+    '/metrics',
+    'Metrics',
     ['admin'],
     Icons.bar_chart,
   );
@@ -231,24 +246,24 @@ class AxisDashboardAppState extends State<AxisDashboardApp> {
             child: const DashboardPage(),
           ),
           Routes.syllabus.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.login,
+            redirectOnIncorrectRole: Routes.dashboard,
             child: SyllabusPage(),
           ),
           Routes.teachers.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.login,
+            redirectOnIncorrectRole: Routes.dashboard,
             child: const TeachersPage(),
           ),
           Routes.invoicing.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.invoicing,
+            redirectOnIncorrectRole: Routes.dashboard,
             child: const InvoicingPage(),
           ),
           Routes.termDetails.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.login,
+            redirectOnIncorrectRole: Routes.dashboard,
             child: const TermDetailsPage(),
           ),
-          Routes.financials.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.login,
-            child: const FinancialsPage(),
+          Routes.metrics.slug: (_) => ProtectedPage(
+            redirectOnIncorrectRole: Routes.dashboard,
+            child: const MetricsPage(),
           ),
           Routes.login.slug: (_) => LoginPage(),
         },

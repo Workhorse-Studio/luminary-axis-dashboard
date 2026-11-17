@@ -8,6 +8,7 @@ Future<JSON?> loadUser() async {
   if (userData != null) {
     role = userData['role'];
     isAdmin = role == 'admin';
+    identifyConduitUser(auth.currentUser);
   }
   return userData;
 }

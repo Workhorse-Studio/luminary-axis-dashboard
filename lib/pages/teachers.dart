@@ -11,14 +11,11 @@ class TeachersPageState extends State<TeachersPage> {
   bool hasLoaded = false;
   late List<TermData> termsData;
   late List<QueryDocumentSnapshot<JSON>> teachersData;
-  final GenericCache<DocumentSnapshot<JSON>> studentCache = GenericCache(
-    (studentId) async =>
-        await firestore.collection('users').doc(studentId).get(),
-  );
   final GenericCache<DocumentSnapshot<JSON>> classesCache = GenericCache(
     (classId) async => await firestore.collection('classes').doc(classId).get(),
   );
   late GlobalState globalState;
+  late Map<String, List<ClassTeacherAssignment>> assignmentsByClass;
 
   late int currentTermIndex;
 
@@ -36,6 +33,8 @@ class TeachersPageState extends State<TeachersPage> {
                     ))
                 .get())
             .docs;
+    await classesCache.initAll(collection: firestore.collection('classes'));
+    assignmentsByClass = await classRosterRepository.assignmentsByClass();
     termsData = globalState.terms;
     currentTermIndex = monthKeyToTermIndex(
       globalState,
@@ -44,18 +43,41 @@ class TeachersPageState extends State<TeachersPage> {
     hasLoaded = true;
   }
 
+  ({int month, int term, int allTime, int classes}) statsFor(
+    QueryDocumentSnapshot<JSON> tDoc,
+  ) {
+    final teacherDataJson = tDoc.data();
+    final classes = {
+      for (final entry in classesCache.registry.entries)
+        if (entry.value.data() != null)
+          entry.key: ClassData.fromJson(entry.value.data()!),
+    };
+    final sessionKeysByClass = teacherSessionKeysByClass(
+      teacherId: tDoc.id,
+      currentClassIds: TeacherData.fromJson(teacherDataJson).classIds.toSet(),
+      classes: classes,
+      assignmentsByClass: assignmentsByClass,
+    );
+    final totals = teacherSessionTotals(
+      sessionKeysByClass: sessionKeysByClass,
+      classes: classes,
+      globalState: globalState,
+      termIndex: currentTermIndex,
+      priorSessionCount:
+          (teacherDataJson['priorSessionCount'] as num?)?.toInt() ?? 0,
+    );
+    return (
+      month: totals.month,
+      term: totals.term,
+      allTime: totals.allTime,
+      classes: TeacherData.fromJson(teacherDataJson).classIds.length,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilderTemplate(
       future: () async {
-        globalState = GlobalState.fromJson(
-          (await firestore.collection('global').doc('state').get()).data()!,
-        );
-        await studentAttendanceStore.ensureInit(
-          classesCache: classesCache,
-          studentCache: studentCache,
-          globalState: globalState,
-        );
         await loadData();
         return 1;
       }(),
@@ -84,101 +106,82 @@ class TeachersPageState extends State<TeachersPage> {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     const SizedBox(height: 40),
-                    if (currentTermIndex >=
-                        studentAttendanceStore.sessionsPerTerm.length)
+                    if (currentTermIndex >= termsData.length)
                       Text(
                         'No term reports to show for this term.',
                         style: body2,
                       ),
-                    if (currentTermIndex <
-                        studentAttendanceStore.sessionsPerTerm.length)
+                    if (currentTermIndex < termsData.length)
                       for (final tDoc in teachersData) ...[
-                        FutureBuilderTemplate(
-                          key: ValueKey('teacher-card-${tDoc.id}-$currentTermIndex'),
-                          future: () async {
-                            await studentAttendanceStore.ensureInit(
-                              classesCache: classesCache,
-                              studentCache: studentCache,
-                              globalState: globalState,
-                            );
-                            return (
-                              (() {
-                                int total = 0;
-                                final teacherDataJson = tDoc.data();
-                                final teacherClasses = TeacherData.fromJson(teacherDataJson).classIds;
-
-                                if (teacherDataJson['priorSessionCount'] != null) {
-                                  total += (teacherDataJson['priorSessionCount'] as num).toInt();
-                                }
-
-                                for (final clId in teacherClasses) {
-                                  final cdJson = classesCache.registry[clId]?.data();
-                                  if (cdJson != null) {
-                                    final cd = ClassData.fromJson(cdJson);
-                                    for (final date in cd.attendance.keys) {
-                                      if (monthKeyToTermIndex(globalState, date) <= currentTermIndex) {
-                                        total++;
-                                      }
-                                    }
-                                  }
-                                }
-                                return total;
-                              })(),                              TermReportWidget(
-                                teacherId: tDoc.id,
-                                termIndex: currentTermIndex,
-                              ),
-                              TeacherData.fromJson(tDoc.data()).classIds.length,
-                            );
-                          }(),
-                          builder: (context, snapshot) => AxisCard(
-                            header: TeacherData.fromJson(tDoc.data()).name,
-                            width: 600,
-                            height: 320,
-                            child: Padding(
-                              padding: const EdgeInsets.all(40),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    "Sessions (Cumulative): ${snapshot.data!.$1}",
-                                    style: heading3,
-                                  ),
-                                  const SizedBox(height: 10),
-                                  Text(
-                                    "No. of classes taught: ${snapshot.data!.$3}",
-                                    style: heading3,
-                                  ),
-                                  const SizedBox(height: 30),
-                                  AxisButton.text(
-                                    label: 'Show Term Report',
-                                    onPressed: () async {
-                                      await showDialog(
-                                        context: context,
-                                        builder: (_) => Center(
-                                          child: SizedBox(
-                                            width:
-                                                MediaQuery.of(
-                                                  context,
-                                                ).size.width *
-                                                0.8,
-                                            height:
-                                                MediaQuery.of(
-                                                  context,
-                                                ).size.height *
-                                                0.8,
-                                            child: Material(
-                                              color: AxisColors.blackPurple50,
-                                              child: snapshot.data!.$2,
+                        Builder(
+                          key: ValueKey(
+                            'teacher-card-${tDoc.id}-$currentTermIndex',
+                          ),
+                          builder: (context) {
+                            final stats = statsFor(tDoc);
+                            return AxisCard(
+                              header: TeacherData.fromJson(tDoc.data()).name,
+                              width: 600,
+                              height: null,
+                              child: Padding(
+                                padding: const EdgeInsets.all(40),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Sessions this month: ${stats.month}',
+                                      style: heading3,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      'Sessions in ${termsData[currentTermIndex].termName}: ${stats.term}',
+                                      style: heading3,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      'Sessions all-time: ${stats.allTime}',
+                                      style: heading3,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      'No. of classes taught: ${stats.classes}',
+                                      style: heading3,
+                                    ),
+                                    const SizedBox(height: 30),
+                                    AxisButton.text(
+                                      label: 'Show Term Report',
+                                      onPressed: () async {
+                                        await showDialog(
+                                          context: context,
+                                          builder: (_) => Center(
+                                            child: SizedBox(
+                                              width:
+                                                  MediaQuery.of(
+                                                    context,
+                                                  ).size.width *
+                                                  0.8,
+                                              height:
+                                                  MediaQuery.of(
+                                                    context,
+                                                  ).size.height *
+                                                  0.8,
+                                              child: Material(
+                                                color: AxisColors.blackPurple50,
+                                                child: TermReportWidget(
+                                                  teacherId: tDoc.id,
+                                                  termIndex: currentTermIndex,
+                                                ),
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                ],
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                          ),
+                            );
+                          },
                         ),
                         const SizedBox(height: 30),
                       ],

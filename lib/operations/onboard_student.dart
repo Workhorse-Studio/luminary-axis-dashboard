@@ -1,6 +1,9 @@
 part of axis_dashboard;
 
-Future<String> onboardStudent(OnboardingStudentData obData) async {
+Future<String> onboardStudent(
+  OnboardingStudentData obData, {
+  DateTime? onboardingTime,
+}) async {
   final existingQuery = await firestore
       .collection('users')
       .where('email', isEqualTo: obData.email)
@@ -28,7 +31,9 @@ Future<String> onboardStudent(OnboardingStudentData obData) async {
     postalCode: obData.postalCode,
     address: obData.address,
     subjectCombi: obData.subjectCombi,
+    level: obData.level,
     referralCode: obData.referralCode,
+    onboardedAt: (onboardingTime ?? DateTime.now()).millisecondsSinceEpoch,
     invoiceIds: List<String?>.generate(numTerms, (_) => null),
     withdrawn: {},
   );

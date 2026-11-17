@@ -26,7 +26,11 @@ class AxisButton extends StatefulWidget {
     this.isHighlighted = false,
     super.key,
   }) : child = Padding(
-         padding: const EdgeInsets.all(14),
+         // A fixed height already sets the button's size; vertical padding
+         // inside it would squeeze the icon and label until they clip.
+         padding: height == null
+             ? const EdgeInsets.all(14)
+             : const EdgeInsets.symmetric(horizontal: 14),
          child: Row(
            children: [
              if (icon != null) ...[
@@ -39,6 +43,7 @@ class AxisButton extends StatefulWidget {
              Text(
                label,
                style: buttonLabel,
+               maxLines: 1,
              ),
            ],
          ),
@@ -154,8 +159,8 @@ class AxisNMButton extends StatelessWidget {
     return NeumorphicButton(
       style: NeumorphicStyle(
         boxShape: NeumorphicBoxShape.stadium(),
-        border: NeumorphicBorder(color: AxisColors.blackPurple20),
-        color: AxisColors.blackPurple30.withValues(alpha: 0.3),
+        border: NeumorphicBorder(color: axisControlBorderSide.color),
+        color: axisControlSurfaceColor,
         shadowLightColor: AxisColors.blackPurple20.withValues(alpha: 0.7),
       ),
       padding: const EdgeInsets.all(0),

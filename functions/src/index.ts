@@ -3,6 +3,7 @@ import {setGlobalOptions} from "firebase-functions/v2";
 import {onDocumentWritten} from "firebase-functions/v2/firestore";
 
 import {loadSyncConfig, mappingById} from "./config.js";
+import {createExistingStudentOnboardingFunction} from "./existing-student-onboarding.js";
 import {syncFirestoreWrite} from "./firestore-sync.js";
 import {createSheetEditWebhook} from "./webhook.js";
 
@@ -16,6 +17,9 @@ setGlobalOptions({
   timeoutSeconds: 120,
   maxInstances: 10,
 });
+
+export const submitExistingStudentOnboarding =
+  createExistingStudentOnboardingFunction();
 
 function firestoreSync(mappingId: string) {
   const mapping = mappingById(config, mappingId);

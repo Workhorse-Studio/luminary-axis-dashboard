@@ -18,6 +18,13 @@ class AttendanceDialogState extends State<AttendanceDialog> {
   AttendanceType selectedBulkType = AttendanceType.presentPhysical;
   final Set<String> selectedStudentIds = {};
   Map<String, int> sessionsLoggedByStudent = {};
+
+  /// Each student's sessions in the term of [date].
+  Map<String, SessionBalance> balanceByStudent = {};
+
+  /// Students who have no session left to be marked present with.
+  Set<String> blockedStudentIds = {};
+  String termName = '';
   DateTime date = DateTime.now();
   int refreshNonce = 0;
 
@@ -75,6 +82,11 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                 }
                 fetchedStudentsData.add((data: studentData, id: studentDoc.id));
               }
+              final globalState = GlobalState.fromJson(
+                (await firestore.collection('global').doc('state').get())
+                    .data()!,
+              );
+              final allocations = await loadTermAllocations();
               fetchedStudentsData.sort(
                 (a, b) => a.data.name.toLowerCase().compareTo(
                   b.data.name.toLowerCase(),
@@ -91,6 +103,41 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                       .where((k) => attendanceKeyMatchesDate(k, date))
                       .toList()
                     ..sort(compareAttendanceKeys);
+              if (globalState.terms.isEmpty) {
+                termName = '';
+                balanceByStudent = {};
+                blockedStudentIds = {};
+              } else {
+                final probeKey = buildAttendanceSessionKey(
+                  date: date,
+                  sessionNumber: nextAttendanceSessionNumberForDate(
+                    classData.attendance.keys,
+                    date,
+                  ),
+                );
+                final termIndex = monthKeyToTermIndex(globalState, probeKey);
+                termName = globalState.terms[termIndex].termName;
+                final balances = sessionBalancesByTerm(
+                  classId: widget.classId,
+                  classData: classData,
+                  globalState: globalState,
+                  allocationsByTerm: allocations,
+                );
+                balanceByStudent = {
+                  for (final student in fetchedStudentsData)
+                    student.id:
+                        balances[termIndex][student.id] ?? SessionBalance.empty,
+                };
+                blockedStudentIds = studentsOverSessionLimit(
+                  classId: widget.classId,
+                  classData: classData,
+                  lessonKey: probeKey,
+                  studentIds: fetchedStudentsData.map((s) => s.id),
+                  globalState: globalState,
+                  allocationsByTerm: allocations,
+                );
+              }
+              selectedStudentIds.removeAll(blockedStudentIds);
               sessionsLoggedByStudent = {
                 for (final student in fetchedStudentsData)
                   student.id: _sessionsLoggedForStudent(
@@ -103,9 +150,13 @@ class AttendanceDialogState extends State<AttendanceDialog> {
             }(),
             builder: (ctx, snapshot) {
               final bool hasStudents = studentsData.isNotEmpty;
+              final eligibleIds = [
+                for (final student in studentsData)
+                  if (!blockedStudentIds.contains(student.id)) student.id,
+              ];
               final bool allSelected =
-                  hasStudents &&
-                  selectedStudentIds.length == studentsData.length;
+                  eligibleIds.isNotEmpty &&
+                  selectedStudentIds.length == eligibleIds.length;
               final bool hasPartialSelection =
                   selectedStudentIds.isNotEmpty && !allSelected;
               final bool canDeleteSelected =
@@ -149,15 +200,13 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                                     : hasPartialSelection
                                     ? null
                                     : false,
-                                onChanged: !hasStudents
+                                onChanged: eligibleIds.isEmpty
                                     ? null
                                     : (value) => setState(() {
                                         if (value == true) {
                                           selectedStudentIds
                                             ..clear()
-                                            ..addAll(
-                                              studentsData.map((s) => s.id),
-                                            );
+                                            ..addAll(eligibleIds);
                                         } else {
                                           selectedStudentIds.clear();
                                         }
@@ -181,6 +230,20 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                               ),
                             ),
                             DataColumn(
+                              label: Tooltip(
+                                message:
+                                    'Sessions left in $termName: allocated '
+                                    'this term plus unused sessions carried '
+                                    'over, minus sessions attended.',
+                                child: Text(
+                                  'Sessions Left',
+                                  style: body2.copyWith(
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            DataColumn(
                               label: Text(
                                 'School',
                                 style: body2.copyWith(
@@ -198,28 +261,64 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                                 cells: [
                                   DataCell(
                                     Checkbox(
+                                      key: ValueKey(
+                                        'attendance-select-${student.id}',
+                                      ),
                                       value: selectedStudentIds.contains(
                                         student.id,
                                       ),
-                                      onChanged: (value) => setState(() {
-                                        if (value == true) {
-                                          selectedStudentIds.add(student.id);
-                                        } else {
-                                          selectedStudentIds.remove(student.id);
-                                        }
-                                      }),
+                                      onChanged:
+                                          blockedStudentIds.contains(
+                                            student.id,
+                                          )
+                                          ? null
+                                          : (value) => setState(() {
+                                              if (value == true) {
+                                                selectedStudentIds.add(
+                                                  student.id,
+                                                );
+                                              } else {
+                                                selectedStudentIds.remove(
+                                                  student.id,
+                                                );
+                                              }
+                                            }),
                                     ),
                                   ),
                                   DataCell(
-                                    Text(
-                                      student.data.name,
-                                      style: body2,
+                                    _StudentNameCell(
+                                      name: student.data.name,
+                                      blockedReason:
+                                          blockedStudentIds.contains(
+                                            student.id,
+                                          )
+                                          ? _blockedReason(
+                                              balanceByStudent[student.id] ??
+                                                  SessionBalance.empty,
+                                            )
+                                          : null,
                                     ),
                                   ),
                                   DataCell(
                                     Text(
                                       '${sessionsLoggedByStudent[student.id] ?? 0}',
                                       style: body2,
+                                    ),
+                                  ),
+                                  DataCell(
+                                    Text(
+                                      _balanceLabel(
+                                        balanceByStudent[student.id] ??
+                                            SessionBalance.empty,
+                                      ),
+                                      style:
+                                          blockedStudentIds.contains(
+                                            student.id,
+                                          )
+                                          ? body2.copyWith(
+                                              color: attendanceBlockedTextColor,
+                                            )
+                                          : body2,
                                     ),
                                   ),
                                   DataCell(
@@ -262,9 +361,9 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                                     firstDate: DateTime.now().subtract(
                                       const Duration(days: 30 * 12),
                                     ),
-                                    lastDate: DateTime.now().add(
-                                      const Duration(days: 30 * 12),
-                                    ),
+                                    // Sessions cannot be logged ahead of
+                                    // time.
+                                    lastDate: DateTime.now(),
                                   );
                                   if (dt == null) return;
                                   setState(() {
@@ -331,40 +430,125 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                                           return;
                                         }
 
-                                        final classDoc = await firestore
+                                        // Picking the session number and
+                                        // writing it in one transaction stops
+                                        // two concurrent logs from taking the
+                                        // same key and overwriting each other.
+                                        final classRef = firestore
                                             .collection('classes')
-                                            .doc(widget.classId)
-                                            .get();
-                                        final classData = ClassData.fromJson(
-                                          classDoc.data()!,
-                                        );
-                                        final int newSessionNumber =
-                                            nextAttendanceSessionNumberForDate(
-                                              classData.attendance.keys,
-                                              date,
+                                            .doc(widget.classId);
+                                        final selected = {
+                                          ...selectedStudentIds,
+                                        };
+                                        final bulkType = selectedBulkType;
+                                        final Set<String>
+                                        overLimit = await firestore.runTransaction((
+                                          transaction,
+                                        ) async {
+                                          final classData = ClassData.fromJson(
+                                            (await transaction.get(
+                                              classRef,
+                                            )).data()!,
+                                          );
+                                          final String
+                                          sessionKey = buildAttendanceSessionKey(
+                                            date: date,
+                                            sessionNumber:
+                                                nextAttendanceSessionNumberForDate(
+                                                  classData.attendance.keys,
+                                                  date,
+                                                ),
+                                          );
+                                          if (bulkType.isPresent) {
+                                            // Re-checked against fresh data so
+                                            // a stale dialog or a concurrent
+                                            // log cannot go over the limit.
+                                            final stateRef = firestore
+                                                .collection('global')
+                                                .doc('state');
+                                            final globalState =
+                                                GlobalState.fromJson(
+                                                  (await transaction.get(
+                                                    stateRef,
+                                                  )).data()!,
+                                                );
+                                            final allocations =
+                                                <String, TermAllocation>{};
+                                            for (final term
+                                                in globalState.terms) {
+                                              final document = await transaction
+                                                  .get(
+                                                    stateRef
+                                                        .collection(
+                                                          'allocations',
+                                                        )
+                                                        .doc(term.termName),
+                                                  );
+                                              if (document.data()
+                                                  case final data?) {
+                                                allocations[term.termName] =
+                                                    TermAllocation.fromJson(
+                                                      data,
+                                                    );
+                                              }
+                                            }
+                                            final blocked =
+                                                studentsOverSessionLimit(
+                                                  classId: widget.classId,
+                                                  classData: classData,
+                                                  lessonKey: sessionKey,
+                                                  studentIds: selected,
+                                                  globalState: globalState,
+                                                  allocationsByTerm:
+                                                      allocations,
+                                                );
+                                            if (blocked.isNotEmpty) {
+                                              return blocked;
+                                            }
+                                          }
+                                          transaction.update(classRef, {
+                                            'attendance.$sessionKey': {
+                                              for (final student
+                                                  in studentsData)
+                                                student.id:
+                                                    selected.contains(
+                                                      student.id,
+                                                    )
+                                                    ? bulkType.name
+                                                    : AttendanceType
+                                                          .absent
+                                                          .name,
+                                            },
+                                          });
+                                          return const <String>{};
+                                        });
+                                        if (overLimit.isNotEmpty) {
+                                          final names = [
+                                            for (final student in studentsData)
+                                              if (overLimit.contains(
+                                                student.id,
+                                              ))
+                                                student.data.name,
+                                          ];
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  'Nothing was logged. No '
+                                                  'sessions left for: '
+                                                  '${names.join(', ')}. Ask an '
+                                                  'admin to allocate more.',
+                                                ),
+                                              ),
                                             );
-                                        final String sessionKey =
-                                            buildAttendanceSessionKey(
-                                              date: date,
-                                              sessionNumber: newSessionNumber,
-                                            );
-
-                                        await firestore
-                                            .collection('classes')
-                                            .doc(widget.classId)
-                                            .update({
-                                              'attendance.$sessionKey': {
-                                                for (final student
-                                                    in studentsData)
-                                                  student.id:
-                                                      selectedStudentIds
-                                                          .contains(student.id)
-                                                      ? selectedBulkType.name
-                                                      : AttendanceType
-                                                            .absent
-                                                            .name,
-                                              },
+                                            setState(() {
+                                              refreshNonce += 1;
                                             });
+                                          }
+                                          return;
+                                        }
                                         studentAttendanceStore.markStale();
                                         if (context.mounted) {
                                           ScaffoldMessenger.of(
@@ -391,82 +575,109 @@ class AttendanceDialogState extends State<AttendanceDialog> {
                                 onPressed: !canDeleteSelected
                                     ? null
                                     : () async {
-                                        final classDoc = await firestore
-                                            .collection('classes')
-                                            .doc(widget.classId)
-                                            .get();
-                                        final classData = ClassData.fromJson(
-                                          classDoc.data()!,
+                                        final confirmed = await showDialog<bool>(
+                                          context: context,
+                                          builder: (_) => ConfirmationDialog(
+                                            confirmationMsg:
+                                                'Remove the latest session on this date for ${selectedStudentIds.length} selected student(s)? This cannot be undone.',
+                                          ),
                                         );
-                                        final sessionKeysForDate =
-                                            classData.attendance.keys
-                                                .where(
-                                                  (key) =>
-                                                      attendanceKeyMatchesDate(
-                                                        key,
-                                                        date,
+                                        if (confirmed != true) return;
+                                        // Only this date's sessions are
+                                        // rewritten, inside a transaction, so
+                                        // sessions logged meanwhile (or on
+                                        // other dates) are never clobbered.
+                                        final classRef = firestore
+                                            .collection('classes')
+                                            .doc(widget.classId);
+                                        final bool
+                                        deleted = await firestore.runTransaction((
+                                          transaction,
+                                        ) async {
+                                          final classData = ClassData.fromJson(
+                                            (await transaction.get(
+                                              classRef,
+                                            )).data()!,
+                                          );
+                                          final sessionKeysForDate =
+                                              classData.attendance.keys
+                                                  .where(
+                                                    (key) =>
+                                                        attendanceKeyMatchesDate(
+                                                          key,
+                                                          date,
+                                                        ),
+                                                  )
+                                                  .toList()
+                                                ..sort(
+                                                  (a, b) =>
+                                                      compareAttendanceKeys(
+                                                        b,
+                                                        a,
                                                       ),
-                                                )
-                                                .toList()
-                                              ..sort(
-                                                (a, b) => compareAttendanceKeys(
-                                                  b,
-                                                  a,
-                                                ),
-                                              );
-                                        final updatedAttendance = {
-                                          for (final entry
-                                              in classData.attendance.entries)
-                                            entry.key:
-                                                Map<
-                                                  String,
-                                                  AttendanceType
-                                                >.from(
-                                                  entry.value,
-                                                ),
-                                        };
-
-                                        for (final studentId
-                                            in selectedStudentIds) {
-                                          final sessionKey =
-                                              _latestPresentSessionKeyForStudent(
-                                                attendance: updatedAttendance,
-                                                sessionKeys: sessionKeysForDate,
-                                                studentId: studentId,
-                                              );
-                                          if (sessionKey == null) {
-                                            if (context.mounted) {
-                                              ScaffoldMessenger.of(
-                                                context,
-                                              ).showSnackBar(
-                                                const SnackBar(
-                                                  content: Text(
-                                                    'One or more selected students no longer has a session to delete.',
+                                                );
+                                          final updatedSessions = {
+                                            for (final key
+                                                in sessionKeysForDate)
+                                              key:
+                                                  Map<
+                                                    String,
+                                                    AttendanceType
+                                                  >.from(
+                                                    classData.attendance[key]!,
                                                   ),
-                                                ),
-                                              );
+                                          };
+
+                                          for (final studentId
+                                              in selectedStudentIds) {
+                                            final sessionKey =
+                                                _latestPresentSessionKeyForStudent(
+                                                  attendance: updatedSessions,
+                                                  sessionKeys:
+                                                      sessionKeysForDate,
+                                                  studentId: studentId,
+                                                );
+                                            if (sessionKey == null) {
+                                              return false;
                                             }
-                                            return;
+                                            updatedSessions[sessionKey]![studentId] =
+                                                AttendanceType.absent;
                                           }
 
-                                          updatedAttendance[sessionKey]![studentId] =
-                                              AttendanceType.absent;
-                                        }
-
-                                        updatedAttendance.removeWhere(
-                                          (_, attendanceByStudent) =>
-                                              attendanceByStudent.values.every(
-                                                (status) => !status.isPresent,
+                                          transaction.update(classRef, {
+                                            for (final MapEntry(
+                                                  :key,
+                                                  :value,
+                                                )
+                                                in updatedSessions.entries)
+                                              'attendance.$key':
+                                                  value.values.any(
+                                                    (status) =>
+                                                        status.isPresent,
+                                                  )
+                                                  ? {
+                                                      for (final e
+                                                          in value.entries)
+                                                        e.key: e.value.name,
+                                                    }
+                                                  : FieldValue.delete(),
+                                          });
+                                          return true;
+                                        });
+                                        if (!deleted) {
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              const SnackBar(
+                                                content: Text(
+                                                  'One or more selected students no longer has a session to delete.',
+                                                ),
                                               ),
-                                        );
-
-                                        await firestore
-                                            .collection('classes')
-                                            .doc(widget.classId)
-                                            .update({
-                                              'attendance': updatedAttendance
-                                                  .toJson(),
-                                            });
+                                            );
+                                          }
+                                          return;
+                                        }
                                         studentAttendanceStore.markStale();
                                         if (context.mounted) {
                                           ScaffoldMessenger.of(
@@ -496,6 +707,73 @@ class AttendanceDialogState extends State<AttendanceDialog> {
           ),
         ),
       ),
+    );
+  }
+
+  static String _balanceLabel(SessionBalance balance) {
+    final carried = balance.carriedIn > 0
+        ? ' (${balance.carriedIn} carried over)'
+        : '';
+    return '${max(0, balance.remaining)} of ${balance.available}$carried';
+  }
+
+  String _blockedReason(SessionBalance balance) {
+    if (balance.available == 0) {
+      return 'No sessions allocated for $termName. Ask an admin to allocate '
+          'sessions.';
+    }
+    if (balance.remaining <= 0) {
+      final used = balance.available == 1
+          ? 'The only session'
+          : 'All ${balance.available} sessions';
+      return '$used for $termName used. Ask an admin to allocate more.';
+    }
+    return 'Marking this lesson would overdraw sessions already used in a '
+        'later term.';
+  }
+}
+
+/// A student's name, greyed out with the reason beside it when they cannot
+/// be marked present.
+/// Blocked students are dimmer than the normal rows (body2 is white at 40%)
+/// so they read as greyed out on the dark theme; the reason stays legible.
+final Color attendanceBlockedTextColor = AxisColors.white50.withValues(
+  alpha: 0.18,
+);
+final Color attendanceBlockedReasonColor = AxisColors.white50.withValues(
+  alpha: 0.5,
+);
+
+class _StudentNameCell extends StatelessWidget {
+  const _StudentNameCell({required this.name, required this.blockedReason});
+
+  final String name;
+  final String? blockedReason;
+
+  @override
+  Widget build(BuildContext context) {
+    final reason = blockedReason;
+    if (reason == null) return Text(name, style: body2);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(name, style: body2.copyWith(color: attendanceBlockedTextColor)),
+        const SizedBox(width: 10),
+        Icon(Icons.block, size: 14, color: attendanceBlockedReasonColor),
+        const SizedBox(width: 4),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: Text(
+            reason,
+            style: caption.copyWith(
+              color: attendanceBlockedReasonColor,
+              fontStyle: FontStyle.italic,
+            ),
+            overflow: TextOverflow.ellipsis,
+            maxLines: 2,
+          ),
+        ),
+      ],
     );
   }
 }

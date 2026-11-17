@@ -3,6 +3,38 @@ import 'package:axis_dashboard/main.dart';
 
 void main() {
   group('Schemas Tests', () {
+    test('InvoiceStatus round-trips the archived status', () {
+      expect(InvoiceStatus.fromJson('archived'), InvoiceStatus.archived);
+      expect(InvoiceStatus.archived.name, 'archived');
+      expect(InvoiceStatus.archived.label, 'Archived');
+      expect(InvoiceStatus.archived.isArchived, isTrue);
+      for (final status in InvoiceStatus.values) {
+        if (status == InvoiceStatus.archived) continue;
+        expect(status.isArchived, isFalse, reason: '${status.name}');
+      }
+    });
+
+    test('an archived invoice survives a JSON round trip', () {
+      final invoice = StudentInvoiceData(
+        invoiceDateFormatted: '01-09-2026',
+        address: '1 Test Street',
+        amtPayable: 190,
+        dueDateFormatted: '08-09-2026',
+        entries: const <InvoiceEntry>[],
+        invoiceId: 'ARCH01',
+        parentName: 'Parent Tan',
+        studentName: 'Alice Tan',
+        invoiceStatus: InvoiceStatus.archived,
+        terms: '2026 T3',
+      );
+
+      final restored = StudentInvoiceData.fromJson(
+        invoice.toJson()..['invoiceStatus'] = 'archived',
+      );
+      expect(restored.invoiceStatus, InvoiceStatus.archived);
+      expect(restored.invoiceStatus.isArchived, isTrue);
+    });
+
     test('StudentInvoiceData fromJson/toJson', () {
       final json = {
         'invoiceType': 'student',
@@ -128,17 +160,139 @@ void main() {
         'postalCode': '123456',
         'school': 'Test School',
         'subjectCombi': 'Science',
+        'level': 'JC1',
         'withdrawn': {'ClassA': false},
+        'onboardedAt': 1785542400000,
       };
 
       final data = StudentData.fromJson(json);
       expect(data.name, 'Jane Doe');
       expect(data.invoiceIds.length, 2);
       expect(data.withdrawn['ClassA'], isFalse);
+      expect(data.onboardedAt, 1785542400000);
+      expect(data.level, StudentLevel.jc1);
 
       final backToJson = data.toJson();
       expect(backToJson['name'], 'Jane Doe');
       expect((backToJson['invoiceIds'] as List).length, 2);
+      expect(backToJson['onboardedAt'], 1785542400000);
+      expect(backToJson['level'], 'JC1');
+    });
+
+    test('StudentLevel accepts canonical values and legacy aliases', () {
+      expect(StudentLevel.parse('Secondary 4'), StudentLevel.secondary4);
+      expect(StudentLevel.parse('sec 3'), StudentLevel.secondary3);
+      expect(StudentLevel.parse('JC1'), StudentLevel.jc1);
+      expect(StudentLevel.parse('j2'), StudentLevel.jc2);
+      expect(StudentLevel.parse('IB5'), StudentLevel.ib5);
+      expect(StudentLevel.parse('IB6'), StudentLevel.ib6);
+      expect(() => StudentLevel.parse('Primary 6'), throwsFormatException);
+    });
+
+    test('StudentLevel applies secondary and multi-subject session rates', () {
+      expect(StudentLevel.secondary2.sessionRateForClassIndex(0), 80.0);
+      expect(StudentLevel.secondary2.sessionRateForClassIndex(1), 80.0);
+      expect(StudentLevel.secondary2.sessionRateForClassIndex(2), 40.0);
+      expect(StudentLevel.jc1.sessionRateForClassIndex(0), 95.0);
+      expect(StudentLevel.jc1.sessionRateForClassIndex(2), 47.5);
+    });
+
+    test('pending onboarding data validates and normalizes current fields', () {
+      const submission = OnboardingStudentData(
+        studentContactNo: ' 81234567 ',
+        studentName: ' Alicia Tan ',
+        parentContactNo: ' 98765432 ',
+        parentName: ' Grace Tan ',
+        email: ' billing@example.com ',
+        address: ' 1 Test Street ',
+        postalCode: ' 123456 ',
+        school: ' Axis Secondary ',
+        subjectCombi: ' PCME ',
+        level: StudentLevel.jc1,
+        referralCode: ' FRIEND-42 ',
+        classes: ['math', 'math'],
+      );
+
+      expect(submission.validationError, isNull);
+      expect(submission.toJson(), {
+        'studentName': 'Alicia Tan',
+        'studentContactNo': '81234567',
+        'parentName': 'Grace Tan',
+        'email': 'billing@example.com',
+        'parentContactNo': '98765432',
+        'address': '1 Test Street',
+        'school': 'Axis Secondary',
+        'postalCode': '123456',
+        'subjectCombi': 'PCME',
+        'level': 'JC1',
+        'referralCode': 'FRIEND-42',
+        'classes': ['math'],
+      });
+    });
+
+    test('pending onboarding data rejects missing current profile fields', () {
+      const submission = OnboardingStudentData(
+        studentContactNo: '81234567',
+        studentName: 'Alicia Tan',
+        parentContactNo: '98765432',
+        parentName: 'Grace Tan',
+        email: '',
+        address: '1 Test Street',
+        postalCode: '123456',
+        school: 'Axis Secondary',
+        subjectCombi: 'PCME',
+        level: StudentLevel.jc1,
+        classes: ['math'],
+      );
+
+      expect(
+        submission.validationError,
+        "Enter the student's invoicing email.",
+      );
+    });
+
+    test('pending onboarding filters match both class and level', () {
+      const student = OnboardingStudentData(
+        studentContactNo: '81234567',
+        studentName: 'Student',
+        parentContactNo: '87654321',
+        parentName: 'Parent',
+        email: 'student@example.com',
+        address: 'Address',
+        postalCode: '123456',
+        school: 'School',
+        subjectCombi: 'PCME',
+        level: StudentLevel.jc1,
+        classes: ['math', 'physics'],
+      );
+
+      expect(
+        pendingOnboardingEntryMatchesFilters(
+          student: student,
+          classTemplateId: 'math',
+          classFilters: {'math'},
+          levelFilters: {StudentLevel.jc1},
+        ),
+        isTrue,
+      );
+      expect(
+        pendingOnboardingEntryMatchesFilters(
+          student: student,
+          classTemplateId: 'physics',
+          classFilters: {'math'},
+          levelFilters: const {},
+        ),
+        isFalse,
+      );
+      expect(
+        pendingOnboardingEntryMatchesFilters(
+          student: student,
+          classTemplateId: 'math',
+          classFilters: const {},
+          levelFilters: {StudentLevel.ib5},
+        ),
+        isFalse,
+      );
     });
 
     test('ClassData supports multi-session attendance keys', () {

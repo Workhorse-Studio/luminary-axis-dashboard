@@ -120,6 +120,7 @@ class _ArmNavigationObserver extends NavigatorObserver {
     final routeName = _nameOf(route);
     if (routeName == null) return;
     _currentArmRoute = routeName;
+    recordConduitNavigation(routeName);
     armClient.addBreadcrumb(
       'Route $verb',
       category: 'navigation',

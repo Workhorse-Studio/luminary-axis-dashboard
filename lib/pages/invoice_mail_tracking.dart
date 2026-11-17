@@ -1,14 +1,5 @@
 part of axis_dashboard;
 
-enum InvoiceMailStage {
-  queued,
-  loading,
-  preparing,
-  transferring,
-  updatingPaymentStatus,
-  completed,
-}
-
 enum InvoiceMailIssueSide {
   client('Client'),
   server('Server');
@@ -112,142 +103,6 @@ class InvoiceMailIssueRepository {
       'resolvedBy': resolvedBy,
     });
   }
-}
-
-Future<void> markInvoicePendingPayment(DocumentReference<JSON> invoice) =>
-    invoice.update(<String, Object?>{
-      'invoiceStatus': InvoiceStatus.pendingPayment.name,
-    });
-
-class InvoiceMailExecutionState {
-  const InvoiceMailExecutionState({
-    required this.id,
-    required this.invoiceId,
-    required this.recipientName,
-    required this.recipientEmail,
-    this.stage = InvoiceMailStage.queued,
-    this.delivered = false,
-    this.finished = false,
-    this.issues = const <InvoiceMailIssue>[],
-  });
-
-  final String id;
-  final String invoiceId;
-  final String recipientName;
-  final String recipientEmail;
-  final InvoiceMailStage stage;
-  final bool delivered;
-  final bool finished;
-  final List<InvoiceMailIssue> issues;
-
-  InvoiceMailExecutionState copyWith({
-    String? recipientName,
-    String? recipientEmail,
-    InvoiceMailStage? stage,
-    bool? delivered,
-    bool? finished,
-    List<InvoiceMailIssue>? issues,
-  }) => InvoiceMailExecutionState(
-    id: id,
-    invoiceId: invoiceId,
-    recipientName: recipientName ?? this.recipientName,
-    recipientEmail: recipientEmail ?? this.recipientEmail,
-    stage: stage ?? this.stage,
-    delivered: delivered ?? this.delivered,
-    finished: finished ?? this.finished,
-    issues: issues ?? this.issues,
-  );
-}
-
-class InvoiceMailBatchSnapshot {
-  const InvoiceMailBatchSnapshot(this.executions);
-
-  final List<InvoiceMailExecutionState> executions;
-
-  int get total => executions.length;
-  int get attempted => executions.where((entry) => entry.finished).length;
-  int get sent => executions.where((entry) => entry.delivered).length;
-  bool get finished => attempted == total;
-  double get progress => total == 0 ? 1 : attempted / total;
-  List<InvoiceMailIssue> get issues => <InvoiceMailIssue>[
-    for (final execution in executions) ...execution.issues,
-  ];
-}
-
-class InvoiceMailBatchController
-    extends ValueNotifier<InvoiceMailBatchSnapshot> {
-  InvoiceMailBatchController(Iterable<InvoiceMailExecutionState> executions)
-    : super(InvoiceMailBatchSnapshot(executions.toList(growable: false)));
-
-  void updateStage(String id, InvoiceMailStage stage) {
-    _replace(id, (entry) => entry.copyWith(stage: stage));
-  }
-
-  void updateRecipient(
-    String id, {
-    required String name,
-    required String email,
-  }) {
-    _replace(
-      id,
-      (entry) => entry.copyWith(recipientName: name, recipientEmail: email),
-    );
-  }
-
-  void addIssue(String id, InvoiceMailIssue issue) {
-    _replace(
-      id,
-      (entry) => entry.copyWith(
-        issues: <InvoiceMailIssue>[
-          ...entry.issues,
-          issue,
-        ],
-      ),
-    );
-  }
-
-  void complete(String id, {required bool delivered}) {
-    _replace(
-      id,
-      (entry) => entry.copyWith(
-        stage: InvoiceMailStage.completed,
-        delivered: delivered,
-        finished: true,
-      ),
-    );
-  }
-
-  void _replace(
-    String id,
-    InvoiceMailExecutionState Function(InvoiceMailExecutionState) transform,
-  ) {
-    value = InvoiceMailBatchSnapshot(<InvoiceMailExecutionState>[
-      for (final entry in value.executions)
-        if (entry.id == id) transform(entry) else entry,
-    ]);
-  }
-}
-
-Future<void> runBoundedInvoiceMailTasks<T>(
-  List<T> tasks, {
-  required int maximumConcurrent,
-  required Future<void> Function(T task) action,
-}) async {
-  if (maximumConcurrent < 1) {
-    throw ArgumentError.value(maximumConcurrent, 'maximumConcurrent');
-  }
-  var nextIndex = 0;
-  Future<void> worker() async {
-    while (nextIndex < tasks.length) {
-      final task = tasks[nextIndex++];
-      await action(task);
-      await Future<void>.delayed(Duration.zero);
-    }
-  }
-
-  await Future.wait(<Future<void>>[
-    for (var i = 0; i < min(maximumConcurrent, tasks.length); i++) worker(),
-  ]);
 }
 
 class InvoiceMailIssuesTable extends StatelessWidget {
@@ -511,107 +366,23 @@ class InvoiceMailIssuesDialog extends StatelessWidget {
   }
 }
 
-class InvoiceMailProgressContent extends StatelessWidget {
-  const InvoiceMailProgressContent({
-    required this.controller,
-    required this.onInfo,
-    super.key,
+/// What a Send All would mail: [items] and [targets] are parallel lists.
+class _InvoiceSendPlan {
+  const _InvoiceSendPlan({
+    required this.title,
+    required this.period,
+    required this.items,
+    required this.targets,
+    this.notes = const <String>[],
+    this.warnings = const <String>[],
   });
 
-  final InvoiceMailBatchController controller;
-  final VoidCallback onInfo;
+  final String title;
 
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<InvoiceMailBatchSnapshot>(
-      valueListenable: controller,
-      builder: (context, batch, _) => Row(
-        children: <Widget>[
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  'Sent ${batch.sent}/${batch.total} invoices'
-                  '${batch.finished && batch.issues.isNotEmpty ? ' • ${batch.issues.length} issues' : ''}',
-                ),
-                const SizedBox(height: 8),
-                LinearProgressIndicator(value: batch.progress),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          IconButton(
-            tooltip: 'Invoice mailing details',
-            onPressed: onInfo,
-            icon: const Icon(Icons.info_outline, color: Colors.white),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _InvoiceMailJob {
-  const _InvoiceMailJob({
-    required this.id,
-    required this.invoiceId,
-    required this.recipientName,
-    required this.recipientEmail,
-    required this.load,
-  });
-
-  final String id;
-  final String invoiceId;
-  final String recipientName;
-  final String recipientEmail;
-  final Future<_InvoiceMailPayload> Function() load;
-}
-
-class _InvoiceMailPayload {
-  const _InvoiceMailPayload({
-    required this.invoiceWidget,
-    required this.recipientName,
-    required this.recipientEmail,
-    required this.timestampLabel,
-    required this.includeFeeStructure,
-    required this.markPendingPayment,
-    this.onProgress,
-  });
-
-  final Widget invoiceWidget;
-  final String recipientName;
-  final String recipientEmail;
-  final String timestampLabel;
-  final bool includeFeeStructure;
-  final Future<void> Function() markPendingPayment;
-  final ValueChanged<String>? onProgress;
-}
-
-class _InvoiceDeliveryOutcome {
-  const _InvoiceDeliveryOutcome({
-    required this.delivered,
-    required this.serverIssues,
-  });
-
-  final bool delivered;
-  final List<({String stage, String message, String? armCaseId})> serverIssues;
-}
-
-class _InvoiceMailFailure implements Exception {
-  const _InvoiceMailFailure({
-    required this.side,
-    required this.stage,
-    required this.message,
-    this.armCaseId,
-  });
-
-  final InvoiceMailIssueSide side;
-  final String stage;
-  final String message;
-  final String? armCaseId;
-
-  @override
-  String toString() => message;
+  /// The period the mail job is labelled with, e.g. "October 2026".
+  final String period;
+  final List<InvoiceSendItem> items;
+  final List<InvoiceMailTarget> targets;
+  final List<String> notes;
+  final List<String> warnings;
 }

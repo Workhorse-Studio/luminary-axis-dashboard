@@ -1,5 +1,34 @@
 part of axis_dashboard;
 
+/// Whether deleting an invoice should offer to tell the recipient to ignore
+/// it: only for invoices that were sent and are still awaiting payment.
+bool invoiceDeletionOffersCorrectionEmail(InvoiceStatus status) =>
+    status == InvoiceStatus.pendingPayment ||
+    status == InvoiceStatus.pendingLatePayment;
+
+/// Whether an invoice may be mailed. Archived invoices are set aside, so they
+/// are skipped by Send All and offer no Send button of their own.
+bool invoiceIsSendable(InvoiceStatus status) => !status.isArchived;
+
+/// Whether an invoice belongs in the billing dashboard. Archived invoices stay
+/// out of the table until "Show Archived" asks for them.
+bool invoiceVisibleInDashboard(
+  InvoiceStatus status, {
+  required bool showArchived,
+}) => showArchived || !status.isArchived;
+
+String invoiceDeletionPrompt(InvoiceStatus status) => switch (status) {
+  _ when invoiceDeletionOffersCorrectionEmail(status) =>
+    'This invoice has already been sent. Delete it, and email the recipient a '
+        'correction notice?',
+  InvoiceStatus.paymentReceived =>
+    'This invoice has been paid. Deleting it removes the payment from Metrics. '
+        'Delete it anyway?',
+  _ => 'Are you sure you want to delete this invoice?',
+};
+
+enum _InvoiceDeleteChoice { delete, deleteAndNotify }
+
 bool invoiceNameMatchesSearch(String name, String query) {
   final normalizedName = name.toLowerCase().trim();
   final normalizedQuery = query.toLowerCase().trim();
@@ -56,6 +85,16 @@ class _InvoicePartyRow {
   });
 }
 
+class _StudentInvoiceProjection {
+  final List<InvoiceTablePeriod> periods;
+  final List<InvoiceDashboardRow> rows;
+
+  const _StudentInvoiceProjection({
+    required this.periods,
+    required this.rows,
+  });
+}
+
 class InvoicingPage extends StatefulWidget {
   const InvoicingPage({super.key});
 
@@ -63,10 +102,138 @@ class InvoicingPage extends StatefulWidget {
   State<StatefulWidget> createState() => InvoicingPageState();
 }
 
+class InvoicingScrollableViewport extends StatelessWidget {
+  final Widget header;
+  final Widget table;
+
+  const InvoicingScrollableViewport({
+    required this.header,
+    required this.table,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      header,
+      Expanded(
+        child: SizedBox(
+          key: const ValueKey('invoicing-table-viewport'),
+          width: double.infinity,
+          child: table,
+        ),
+      ),
+    ],
+  );
+}
+
+class InvoicingControlRow extends StatelessWidget {
+  final List<Widget> children;
+  final EdgeInsetsGeometry padding;
+  final MainAxisAlignment alignment;
+
+  const InvoicingControlRow({
+    required this.children,
+    this.padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+    this.alignment = MainAxisAlignment.start,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: padding,
+    child: LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minWidth: constraints.maxWidth),
+          child: Row(
+            mainAxisAlignment: alignment,
+            children: [
+              for (var index = 0; index < children.length; index++) ...[
+                if (index > 0) const SizedBox(width: 12),
+                children[index],
+              ],
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class InvoicingActionBar extends StatelessWidget {
+  final ScrollController controller;
+  final List<Widget> actions;
+
+  const InvoicingActionBar({
+    required this.controller,
+    required this.actions,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+    child: LayoutBuilder(
+      builder: (context, constraints) => Scrollbar(
+        controller: controller,
+        child: SingleChildScrollView(
+          key: const ValueKey('invoicing-action-scroll'),
+          controller: controller,
+          scrollDirection: Axis.horizontal,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: constraints.maxWidth),
+            child: Row(
+              key: const ValueKey('invoicing-action-row'),
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                for (var index = 0; index < actions.length; index++) ...[
+                  if (index > 0) const SizedBox(width: 8),
+                  actions[index],
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class InvoicingViewSelector extends StatelessWidget {
+  final int value;
+  final ValueChanged<int> onChanged;
+
+  const InvoicingViewSelector({
+    required this.value,
+    required this.onChanged,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    key: const ValueKey('billing-view-selector'),
+    child: AxisDropdownButton<int>(
+      key: ValueKey('billing-view-dropdown-$value'),
+      width: 230,
+      initialSelection: value,
+      entries: const [
+        ('Students', 0),
+        ('Teachers', 1),
+      ],
+      seaprateInitialSelectionEntry: false,
+      onSelected: (nextValue) {
+        if (nextValue != null && nextValue != value) onChanged(nextValue);
+      },
+    ),
+  );
+}
+
 class InvoicingPageState extends State<InvoicingPage> {
   int currentTabIndex = 0;
   final TextEditingController searchController = TextEditingController();
-  final Map<String, pdf.ExportFrame> frames = {};
+  final ScrollController actionScrollController = ScrollController();
   final GenericCache<DocumentSnapshot<JSON>> studentCache = GenericCache(
     (studentId) async =>
         await firestore.collection('users').doc(studentId).get(),
@@ -98,7 +265,12 @@ class InvoicingPageState extends State<InvoicingPage> {
             .get(),
       );
 
-  final Map<String, Map<String, Map<String, int>>> sessionsMap = {};
+  /// The last teacher pay calculation, from Refresh Invoices.
+  TeacherPayCalculation? _teacherPay;
+
+  /// Sent teacher invoices whose amount no longer matches the calculation,
+  /// by invoice ID. Sent invoices are never rewritten, so this is shown.
+  final Map<String, String> _teacherInvoiceMismatches = {};
   final Map<String, String> classIdToTeacherNameMap = {};
   final Map<String, TextEditingController> studentRemarksControllers = {};
   final Map<String, Timer> studentRemarksSaveTimers = {};
@@ -106,13 +278,17 @@ class InvoicingPageState extends State<InvoicingPage> {
   Future<Map<String, DocumentSnapshot<JSON>>>? _teacherTabFuture;
   Timer? _searchTimer;
   String _searchQuery = '';
-  Future<InvoiceMailBatchSnapshot>? _activeMailBatchRun;
+  bool _submittingMailJob = false;
   InvoiceTableGrouping _studentGrouping = InvoiceTableGrouping.month;
   DateTimeRange? _studentDateRange;
   bool _includeManualInvoices = true;
   bool _showOnlyUnpaid = false;
+  bool _showArchived = false;
   final List<InvoiceViewFilter> _invoiceFilters = [];
-  final Set<String> _selectedStudentIds = {};
+  final ValueNotifier<Set<String>> _selectedStudentIds = ValueNotifier(
+    <String>{},
+  );
+  _StudentInvoiceProjection? _studentProjectionCache;
 
   int year = DateTime.now().year;
   String selectedTeacherMonthId =
@@ -121,6 +297,8 @@ class InvoicingPageState extends State<InvoicingPage> {
   @override
   void dispose() {
     searchController.dispose();
+    actionScrollController.dispose();
+    _selectedStudentIds.dispose();
     _searchTimer?.cancel();
     for (final controller in studentRemarksControllers.values) {
       controller.dispose();
@@ -142,117 +320,97 @@ class InvoicingPageState extends State<InvoicingPage> {
           icon: const Icon(Icons.error_outline),
         ),
       ],
-      body: (context) => DefaultTabController(
-        length: 2,
-        child: SizedBox.expand(
-          child: Column(
+      body: (context) => AxisControlTheme(
+        child: InvoicingScrollableViewport(
+          header: Column(
             children: [
               _buildDashboardActionRow(),
               if (currentTabIndex == 0) _buildStudentControls(),
-              if (currentTabIndex == 1) _buildTeacherPeriodControls(),
-              TabBar(
-                onTap: (index) {
-                  currentTabIndex = index;
-                  setState(() {});
-                },
-                dividerColor: AxisColors.blackPurple20.withValues(alpha: 0.35),
-                indicatorColor: AxisColors.lilacPurple20,
-                tabs: [
-                  Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Text(
-                      'Students',
-                      style: heading3.copyWith(
-                        color: currentTabIndex == 0
-                            ? AxisColors.lilacPurple20
-                            : AxisColors.lilacPurple50,
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Text(
-                      'Teachers',
-                      style: heading3.copyWith(
-                        color: currentTabIndex == 1
-                            ? AxisColors.lilacPurple20
-                            : AxisColors.lilacPurple50,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.topLeft,
-                  child: TabBarView(
-                    children: [
-                      generateTabView('student'),
-                      generateTabView('teacher'),
-                    ],
-                  ),
-                ),
-              ),
             ],
+          ),
+          table: Align(
+            alignment: Alignment.topLeft,
+            child: currentTabIndex == 0
+                ? generateTabView('student')
+                : generateTabView('teacher'),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildDashboardActionRow() => Padding(
-    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-    child: LayoutBuilder(
-      builder: (context, constraints) => Align(
-        alignment: Alignment.centerRight,
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          alignment: WrapAlignment.end,
-          children: [
-            AxisButton.text(
-              key: const ValueKey('refresh-invoices'),
-              width: 176,
-              height: 48,
-              icon: Icons.refresh,
-              label: 'Refresh Invoices',
-              onPressed: _refreshInvoices,
-            ),
-            AxisButton.text(
-              key: const ValueKey('send-all-invoices'),
-              width: 124,
-              height: 48,
-              icon: Icons.send_outlined,
-              label: 'Send All',
-              onPressed: _activeMailBatchRun == null ? _sendAllInvoices : null,
-            ),
-            if (currentTabIndex == 0)
-              AxisButton.text(
-                key: const ValueKey('show-unpaid-invoices'),
-                width: 154,
-                height: 48,
-                icon: _showOnlyUnpaid
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
-                label: _showOnlyUnpaid ? 'Show All' : 'Show Unpaid',
-                isHighlighted: _showOnlyUnpaid,
-                onPressed: () => setState(
-                  () => _showOnlyUnpaid = !_showOnlyUnpaid,
-                ),
-              ),
-            if (currentTabIndex == 0)
-              AxisButton.text(
-                key: const ValueKey('manual-invoice-open'),
-                width: 168,
-                height: 48,
-                icon: Icons.note_add_outlined,
-                label: 'Manual Invoice',
-                onPressed: _showManualInvoiceDialog,
-              ),
-          ],
-        ),
+  Widget _buildDashboardActionRow() => InvoicingActionBar(
+    controller: actionScrollController,
+    actions: [
+      InvoicingViewSelector(
+        value: currentTabIndex,
+        onChanged: (value) => setState(() => currentTabIndex = value),
       ),
-    ),
+      if (currentTabIndex == 1) _buildTeacherYearSelector(),
+      if (currentTabIndex == 1) _buildTeacherMonthSelector(),
+      AxisButton.text(
+        key: const ValueKey('refresh-invoices'),
+        icon: Icons.refresh,
+        label: 'Refresh Invoices',
+        onPressed: _refreshInvoices,
+      ),
+      AxisButton.text(
+        key: const ValueKey('send-all-invoices'),
+        icon: Icons.send_outlined,
+        label: 'Send All',
+        onPressed: !_submittingMailJob ? _sendAllInvoices : null,
+      ),
+      if (currentTabIndex == 0)
+        ValueListenableBuilder<Set<String>>(
+          valueListenable: _selectedStudentIds,
+          builder: (context, selected, _) => AxisButton.text(
+            key: const ValueKey('send-selected-invoices'),
+            icon: Icons.forward_to_inbox_outlined,
+            label: selected.isEmpty
+                ? 'Send Selected'
+                : 'Send Selected (${selected.length})',
+            onPressed: !_submittingMailJob && selected.isNotEmpty
+                ? _sendSelectedInvoices
+                : null,
+          ),
+        ),
+      AxisButton.text(
+        key: const ValueKey('invoice-mail-reports'),
+        icon: Icons.mark_email_read_outlined,
+        label: 'Mail Reports',
+        onPressed: () => showInvoiceMailReports(context),
+      ),
+      if (currentTabIndex == 0)
+        AxisButton.text(
+          key: const ValueKey('show-unpaid-invoices'),
+          icon: _showOnlyUnpaid
+              ? Icons.visibility_off_outlined
+              : Icons.visibility_outlined,
+          label: _showOnlyUnpaid ? 'Show All' : 'Show Unpaid',
+          isHighlighted: _showOnlyUnpaid,
+          onPressed: () => setState(
+            () => _showOnlyUnpaid = !_showOnlyUnpaid,
+          ),
+        ),
+      if (currentTabIndex == 0)
+        AxisButton.text(
+          key: const ValueKey('show-archived-invoices'),
+          icon: _showArchived ? Icons.inventory_2 : Icons.inventory_2_outlined,
+          label: _showArchived ? 'Hide Archived' : 'Show Archived',
+          isHighlighted: _showArchived,
+          onPressed: () => setState(() {
+            _showArchived = !_showArchived;
+            _invalidateStudentProjection();
+          }),
+        ),
+      if (currentTabIndex == 0)
+        AxisButton.text(
+          key: const ValueKey('manual-invoice-open'),
+          icon: Icons.note_add_outlined,
+          label: 'Manual Invoice',
+          onPressed: _showManualInvoiceDialog,
+        ),
+    ],
   );
 
   Widget _buildStudentControls() => DecoratedBox(
@@ -263,135 +421,133 @@ class InvoicingPageState extends State<InvoicingPage> {
         ),
       ),
     ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    child: InvoicingControlRow(
+      key: const ValueKey('invoice-filter-row'),
       children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              ActionChip(
-                key: const ValueKey('add-invoice-filter'),
-                avatar: const Icon(Icons.add, size: 18),
-                label: const Text('Add Filter'),
-                onPressed: _showAddFilterDialog,
-              ),
-              for (var index = 0; index < _invoiceFilters.length; index++)
-                InputChip(
-                  key: ValueKey('invoice-filter-chip-$index'),
-                  label: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 360),
-                    child: Text(
-                      _filterDisplayLabel(_invoiceFilters[index]),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  onDeleted: () => setState(
-                    () => _invoiceFilters.removeAt(index),
-                  ),
-                ),
-            ],
-          ),
+        ActionChip(
+          key: const ValueKey('add-invoice-filter'),
+          avatar: const Icon(Icons.add, size: 18),
+          label: const Text('Add Filter'),
+          onPressed: _showAddFilterDialog,
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-          child: LayoutBuilder(
-            builder: (context, constraints) => Wrap(
-              spacing: 20,
-              runSpacing: 10,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      'By Month',
-                      style: body2.copyWith(
-                        color: _studentGrouping == InvoiceTableGrouping.month
-                            ? AxisColors.white50
-                            : body2.color,
-                      ),
-                    ),
-                    Switch(
-                      key: const ValueKey('invoice-grouping-toggle'),
-                      value: _studentGrouping == InvoiceTableGrouping.term,
-                      onChanged: (byTerm) => setState(() {
-                        _studentGrouping = byTerm
-                            ? InvoiceTableGrouping.term
-                            : InvoiceTableGrouping.month;
-                        _invoiceFilters.removeWhere(
-                          (filter) =>
-                              filter.property == InvoiceFilterProperty.period,
-                        );
-                      }),
-                    ),
-                    Text(
-                      'By Term',
-                      style: body2.copyWith(
-                        color: _studentGrouping == InvoiceTableGrouping.term
-                            ? AxisColors.white50
-                            : body2.color,
-                      ),
-                    ),
-                  ],
-                ),
-                OutlinedButton.icon(
-                  key: const ValueKey('invoice-date-range-button'),
-                  onPressed: _showDateRangeDialog,
-                  icon: const Icon(Icons.calendar_month_outlined, size: 18),
-                  label: Text(_dateRangeLabel(_effectiveStudentDateRange)),
-                ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Checkbox(
-                      key: const ValueKey('include-manual-invoices'),
-                      value: _includeManualInvoices,
-                      onChanged: (value) => setState(
-                        () => _includeManualInvoices = value ?? false,
-                      ),
-                    ),
-                    const Text('Include manual invoices'),
-                  ],
-                ),
-              ],
+        for (var index = 0; index < _invoiceFilters.length; index++)
+          InputChip(
+            key: ValueKey('invoice-filter-chip-$index'),
+            label: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Text(
+                _filterDisplayLabel(_invoiceFilters[index]),
+              ),
+            ),
+            onDeleted: () => setState(
+              () => _invoiceFilters.removeAt(index),
             ),
           ),
-        ),
       ],
     ),
   );
 
-  Widget _buildTeacherPeriodControls() => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-    child: Row(
-      mainAxisAlignment: MainAxisAlignment.end,
+  List<Widget> _buildStudentTableControls() => [
+    Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          tooltip: 'Previous year',
-          onPressed: () => setState(() {
-            year--;
-            syncSelectedTeacherMonthIdForYear();
-          }),
-          icon: const Icon(Icons.chevron_left),
+        Text(
+          'By Month',
+          style: body2.copyWith(
+            color: _studentGrouping == InvoiceTableGrouping.month
+                ? AxisColors.white50
+                : body2.color,
+          ),
         ),
-        Text('$year', style: heading3),
-        IconButton(
-          tooltip: 'Next year',
-          onPressed: DateTime.now().year > year
-              ? () => setState(() {
-                  year++;
-                  syncSelectedTeacherMonthIdForYear();
-                })
-              : null,
-          icon: const Icon(Icons.chevron_right),
+        Switch(
+          key: const ValueKey('invoice-grouping-toggle'),
+          value: _studentGrouping == InvoiceTableGrouping.term,
+          onChanged: (byTerm) => setState(() {
+            _studentGrouping = byTerm
+                ? InvoiceTableGrouping.term
+                : InvoiceTableGrouping.month;
+            _invalidateStudentProjection();
+            _invoiceFilters.removeWhere(
+              (filter) => filter.property == InvoiceFilterProperty.period,
+            );
+          }),
+        ),
+        Text(
+          'By Term',
+          style: body2.copyWith(
+            color: _studentGrouping == InvoiceTableGrouping.term
+                ? AxisColors.white50
+                : body2.color,
+          ),
         ),
       ],
     ),
+    AxisButton.text(
+      key: const ValueKey('invoice-date-range-button'),
+      onPressed: _showDateRangeDialog,
+      icon: Icons.calendar_month_outlined,
+      label: _dateRangeLabel(_effectiveStudentDateRange),
+    ),
+    Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Checkbox(
+          key: const ValueKey('include-manual-invoices'),
+          value: _includeManualInvoices,
+          onChanged: (value) => setState(() {
+            _includeManualInvoices = value ?? false;
+            _invalidateStudentProjection();
+          }),
+        ),
+        Text('Include manual invoices', style: body2),
+      ],
+    ),
+  ];
+
+  Widget _buildTeacherYearSelector() => Row(
+    key: const ValueKey('teacher-year-selector'),
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      IconButton(
+        tooltip: 'Previous year',
+        onPressed: () => setState(() {
+          year--;
+          syncSelectedTeacherMonthIdForYear();
+        }),
+        icon: const Icon(Icons.chevron_left),
+      ),
+      Text('$year', style: heading3),
+      IconButton(
+        tooltip: 'Next year',
+        onPressed: DateTime.now().year > year
+            ? () => setState(() {
+                year++;
+                syncSelectedTeacherMonthIdForYear();
+              })
+            : null,
+        icon: const Icon(Icons.chevron_right),
+      ),
+    ],
   );
+
+  /// The month teacher Send All mails.
+  Widget _buildTeacherMonthSelector() {
+    final monthId = selectedTeacherMonthIdForYear();
+    return AxisDropdownButton<String>(
+      key: ValueKey('teacher-month-selector-$monthId'),
+      width: 230,
+      entries: [
+        for (final id in generateMonthIds().reversed)
+          (formatMonthIdLabel(id), id),
+      ],
+      seaprateInitialSelectionEntry: false,
+      initalLabel: formatMonthIdLabel(monthId),
+      initialSelection: monthId,
+      onSelected: (value) {
+        if (value != null) setState(() => selectedTeacherMonthId = value);
+      },
+    );
+  }
 
   Future<void> _refreshInvoices() async {
     try {
@@ -424,8 +580,18 @@ class InvoicingPageState extends State<InvoicingPage> {
               .where('invoiceType', isEqualTo: 'student'),
           force: true,
         );
+        _invalidateStudentProjection();
+        // FutureBuilder retains a completed (or failed) future. Replace it
+        // after the refresh so a prior load error cannot keep the dashboard
+        // on its error view despite a successful reconciliation.
+        _studentTabFuture = Future<Map<String, DocumentSnapshot<JSON>>>.value(
+          studentCache.registry,
+        );
       } else {
-        numUpdated = await fetchUpdatedTeacherInvoices(forceAll: true);
+        numUpdated = await fetchUpdatedTeacherInvoices();
+        _teacherTabFuture = Future<Map<String, DocumentSnapshot<JSON>>>.value(
+          teachersCache.registry,
+        );
       }
       if (!mounted) return;
       setState(() {});
@@ -450,56 +616,136 @@ class InvoicingPageState extends State<InvoicingPage> {
         if (viewType == 'student') {
           return _buildStudentInvoiceTable();
         }
-        final rows = _visibleRows(viewType);
+        final rows = _visibleTeacherRows();
         final theme = Theme.of(context);
         if (rows.isEmpty) {
           return Center(
             child: Text('No invoice entries found.', style: body2),
           );
         }
-        return Theme(
-          data: theme.copyWith(
-            textTheme: theme.textTheme.copyWith(bodySmall: body2),
+        final unmatched = _teacherPay?.unmatched ?? const [];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (unmatched.isNotEmpty)
+              _buildUnmatchedTeacherPayBanner(unmatched),
+            Expanded(child: _buildTeacherTable(theme, rows, viewType)),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildUnmatchedTeacherPayBanner(List<UnmatchedTeacherPayLine> lines) {
+    final sessions = lines.fold(0, (total, line) => total + line.sessions);
+    return Padding(
+      key: const ValueKey('teacher-pay-unmatched-banner'),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '${lines.length} student invoice '
+              '${lines.length == 1 ? 'line or lesson' : 'lines or lessons'} '
+              '($sessions ${sessions == 1 ? 'session' : 'sessions'}) could '
+              'not be credited to a teacher, so no one is paid for them yet.',
+              style: body2,
+            ),
           ),
-          child: DataTable2(
-            key: ValueKey('$viewType-$year-$_searchQuery'),
-            rows: [for (final row in rows) _buildInvoiceRow(viewType, row)],
-            showCheckboxColumn: false,
-            fixedLeftColumns: 1,
-            dataRowHeight: 110,
-            dividerThickness: 0.2,
-            border: TableBorder(
-              verticalInside: BorderSide(
-                color: AxisColors.blackPurple20.withValues(alpha: 0.35),
-                width: 1,
-              ),
-              horizontalInside: BorderSide(
-                color: AxisColors.blackPurple20.withValues(alpha: 0.15),
-                width: 0.5,
+          AxisButton.text(
+            key: const ValueKey('teacher-pay-unmatched-details'),
+            label: 'Details',
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                backgroundColor: AxisColors.blackPurple30,
+                title: Text('Uncredited lines and lessons', style: heading2),
+                content: SizedBox(
+                  width: 720,
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final line in lines)
+                        ListTile(
+                          dense: true,
+                          title: Text(
+                            line.invoiceId.isEmpty
+                                ? 'Lesson · ${formatMonthIdLabel(line.monthId)}'
+                                : '${line.studentName} · ${line.invoiceId} · '
+                                      '${formatMonthIdLabel(line.monthId)}',
+                            style: body2,
+                          ),
+                          subtitle: Text(
+                            '"${line.description}" × ${line.sessions}: '
+                            '${line.reason}',
+                            style: caption,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  AxisButton.text(
+                    label: 'Close',
+                    onPressed: () => Navigator.of(dialogContext).pop(),
+                  ),
+                ],
               ),
             ),
-            columns: [
-              DataColumn2(
-                fixedWidth: 160,
-                label: Text(
-                  'Name',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTeacherTable(
+    ThemeData theme,
+    List<_InvoicePartyRow> rows,
+    String viewType,
+  ) {
+    return Theme(
+      data: theme.copyWith(
+        textTheme: theme.textTheme.copyWith(bodySmall: body2),
+      ),
+      child: DataTable2(
+        key: ValueKey('$viewType-$year-$_searchQuery'),
+        rows: [for (final row in rows) _buildTeacherInvoiceRow(row)],
+        showCheckboxColumn: false,
+        fixedLeftColumns: 1,
+        dataRowHeight: 110,
+        dividerThickness: 0.2,
+        border: TableBorder(
+          verticalInside: BorderSide(
+            color: AxisColors.blackPurple20.withValues(alpha: 0.35),
+            width: 1,
+          ),
+          horizontalInside: BorderSide(
+            color: AxisColors.blackPurple20.withValues(alpha: 0.15),
+            width: 0.5,
+          ),
+        ),
+        columns: [
+          DataColumn2(
+            fixedWidth: 160,
+            label: Text(
+              'Name',
+              style: body2.copyWith(fontWeight: FontWeight.bold),
+            ),
+          ),
+          for (final monthId in generateMonthIds())
+            DataColumn2(
+              minWidth: 560,
+              label: Center(
+                child: Text(
+                  "${monthId.split('-')[0]}/${monthId.split('-')[1].substring(2)}",
                   style: body2.copyWith(fontWeight: FontWeight.bold),
                 ),
               ),
-              for (final monthId in generateMonthIds())
-                DataColumn2(
-                  minWidth: 560,
-                  label: Center(
-                    child: Text(
-                      "${monthId.split('-')[0]}/${monthId.split('-')[1].substring(2)}",
-                      style: body2.copyWith(fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        );
-      },
+            ),
+        ],
+      ),
     );
   }
 
@@ -529,28 +775,21 @@ class InvoicingPageState extends State<InvoicingPage> {
   }
 
   String _dateRangeLabel(DateTimeRange range) {
-    final format = DateFormat('d MMM yyyy, HH:mm:ss');
+    final format = DateFormat('dd/MM/yy');
     return '${format.format(range.start)} – ${format.format(range.end)}';
   }
 
   Widget _buildStudentInvoiceTable() {
-    final periods = buildInvoiceTablePeriods(
-      grouping: _studentGrouping,
-      range: _effectiveStudentDateRange,
-      terms: globalState?.terms ?? const <TermData>[],
-    );
-    final dashboardRows =
-        [
-            for (final party in _eligibleStudentRows())
-              _buildStudentDashboardRow(party, periods),
-          ].where(_studentDashboardRowIsVisible).toList()
-          ..sort((left, right) => left.name.compareTo(right.name));
+    final projection = _studentProjectionCache ??= _buildStudentProjection();
+    final dashboardRows = projection.rows
+        .where(_studentDashboardRowIsVisible)
+        .toList();
 
     return Padding(
       padding: const EdgeInsets.all(16),
       child: InvoiceDashboardTable(
         rows: dashboardRows,
-        periods: periods,
+        periods: projection.periods,
         selectedRowIds: _selectedStudentIds,
         searchController: searchController,
         searchQuery: _searchQuery,
@@ -560,20 +799,21 @@ class InvoicingPageState extends State<InvoicingPage> {
           searchController.clear();
           _applySearch('');
         },
-        onSelectAll: (selected) => setState(() {
+        toolbarControls: _buildStudentTableControls(),
+        onSelectAll: (selected) {
+          final next = Set<String>.of(_selectedStudentIds.value);
           if (selected) {
-            _selectedStudentIds.addAll(dashboardRows.map((row) => row.id));
+            next.addAll(dashboardRows.map((row) => row.id));
           } else {
-            _selectedStudentIds.removeAll(dashboardRows.map((row) => row.id));
+            next.removeAll(dashboardRows.map((row) => row.id));
           }
-        }),
-        onSelectRow: (rowId, selected) => setState(() {
-          if (selected) {
-            _selectedStudentIds.add(rowId);
-          } else {
-            _selectedStudentIds.remove(rowId);
-          }
-        }),
+          _selectedStudentIds.value = next;
+        },
+        onSelectRow: (rowId, selected) {
+          final next = Set<String>.of(_selectedStudentIds.value);
+          selected ? next.add(rowId) : next.remove(rowId);
+          _selectedStudentIds.value = next;
+        },
         onNameTap: (row) => _showStudentInfo(row.id, row.document),
         remarksControllerFor: _studentBillingRemarksController,
         onRemarksChanged: _scheduleStudentBillingRemarksSave,
@@ -582,34 +822,178 @@ class InvoicingPageState extends State<InvoicingPage> {
     );
   }
 
-  List<_InvoicePartyRow> _eligibleStudentRows() => [
-    for (final entry in studentCache.registry.entries)
-      if (StudentData.fromJson(entry.value.data()!) case final student)
-        if (!isStudentCompletelyWithdrawn(
-              entry.key,
-              student,
-              classesCache,
-            ) ||
-            (studentAttendanceStore.invoicesData.length >
-                    globalState!.currentTermNum &&
-                studentAttendanceStore.invoicesData[globalState!.currentTermNum]
-                    .containsKey(entry.key)))
+  void _invalidateStudentProjection() => _studentProjectionCache = null;
+
+  _StudentInvoiceProjection _buildStudentProjection() {
+    final range = _effectiveStudentDateRange;
+    final terms = globalState?.terms ?? const <TermData>[];
+    final periods = buildInvoiceTablePeriods(
+      grouping: _studentGrouping,
+      range: range,
+      terms: terms,
+    );
+    final classIdsByStudent = <String, Set<String>>{};
+    final classNamesByStudent = <String, Set<String>>{};
+    for (final classDocument in classesCache.registry.values) {
+      final classData = ClassData.fromJson(classDocument.data()!);
+      for (final studentId in classData.studentIds) {
+        classIdsByStudent
+            .putIfAbsent(studentId, () => <String>{})
+            .add(
+              classDocument.id,
+            );
+        classNamesByStudent
+            .putIfAbsent(studentId, () => <String>{})
+            .add(
+              classData.name,
+            );
+      }
+    }
+
+    final parties = <_InvoicePartyRow>[];
+    for (final entry in studentCache.registry.entries) {
+      final student = StudentData.fromJson(entry.value.data()!);
+      final classIds = classIdsByStudent[entry.key] ?? const <String>{};
+      final completelyWithdrawn =
+          classIds.isNotEmpty &&
+          !classIds.any((classId) => student.withdrawn[classId] != true);
+      final hasCurrentInvoice =
+          globalState != null &&
+          studentAttendanceStore.invoicesData.length >
+              globalState!.effectiveCurrentTermNum &&
+          studentAttendanceStore
+              .invoicesData[globalState!.effectiveCurrentTermNum]
+              .containsKey(entry.key);
+      if (!completelyWithdrawn || hasCurrentInvoice) {
+        parties.add(
           _InvoicePartyRow(
             id: entry.key,
             name: student.name,
             document: entry.value,
           ),
-  ];
+        );
+      }
+    }
+
+    final partyById = {for (final party in parties) party.id: party};
+    final partyIdsByName = <String, List<String>>{};
+    for (final party in parties) {
+      partyIdsByName.putIfAbsent(party.name, () => <String>[]).add(party.id);
+    }
+    final entriesByStudent = <String, List<DisplayedStudentInvoice>>{
+      for (final party in parties) party.id: <DisplayedStudentInvoice>[],
+    };
+    final seenByStudent = <String, Set<String>>{
+      for (final party in parties) party.id: <String>{},
+    };
+
+    for (
+      var termIndex = 0;
+      termIndex < studentAttendanceStore.invoicesData.length;
+      termIndex++
+    ) {
+      for (final invoiceEntry in [
+        for (final MapEntry(key: studentId, value: invoices)
+            in studentAttendanceStore.invoicesData[termIndex].entries)
+          for (final invoice in invoices) MapEntry(studentId, invoice),
+      ]) {
+        if (!partyById.containsKey(invoiceEntry.key)) continue;
+        final invoice = invoiceEntry.value;
+        if (invoice.amtPayable == 0) continue;
+        if (!seenByStudent[invoiceEntry.key]!.add(invoice.invoiceId)) continue;
+        final fallbackDate = termIndex < terms.length
+            ? DateTime.fromMillisecondsSinceEpoch(
+                terms[termIndex].termStartDate,
+              )
+            : range.start;
+        final date =
+            parseArchivedInvoiceDate(invoice.invoiceDateFormatted) ??
+            fallbackDate;
+        if (date.isBefore(range.start) || date.isAfter(range.end)) continue;
+        entriesByStudent[invoiceEntry.key]!.add(
+          DisplayedStudentInvoice(
+            invoice: invoice,
+            date: date,
+            termIndex: termIndex,
+            isManual: false,
+          ),
+        );
+      }
+    }
+
+    for (final document in studentInvoicesCache.registry.values) {
+      final data = document.data();
+      if (data == null) continue;
+      StudentInvoiceData invoice;
+      try {
+        invoice = StudentInvoiceData.fromJson(data);
+      } catch (_) {
+        continue;
+      }
+      if (invoice.amtPayable == 0) continue;
+      final isManual =
+          invoice.invoiceId.startsWith('MANUAL-') ||
+          invoice.terms.toLowerCase() == 'custom';
+      if (isManual && !_includeManualInvoices) continue;
+      final date = parseArchivedInvoiceDate(invoice.invoiceDateFormatted);
+      if (date == null ||
+          date.isBefore(range.start) ||
+          date.isAfter(range.end)) {
+        continue;
+      }
+      var termIndex = terms.indexWhere(
+        (term) => term.termName == invoice.terms,
+      );
+      if (termIndex < 0) {
+        termIndex = terms.indexWhere((term) => term.containsDay(date));
+      }
+      final storedStudentId = data['studentId'];
+      final studentIds =
+          storedStudentId is String && partyById.containsKey(storedStudentId)
+          ? <String>[storedStudentId]
+          : partyIdsByName[invoice.studentName] ?? const <String>[];
+      for (final studentId in studentIds) {
+        if (!seenByStudent[studentId]!.add(invoice.invoiceId)) continue;
+        entriesByStudent[studentId]!.add(
+          DisplayedStudentInvoice(
+            invoice: invoice,
+            date: date,
+            termIndex: termIndex < 0 ? null : termIndex,
+            isManual: isManual,
+          ),
+        );
+      }
+    }
+
+    final rows = <InvoiceDashboardRow>[
+      for (final party in parties)
+        _buildStudentDashboardRow(
+          party,
+          periods,
+          entries: entriesByStudent[party.id]!,
+          classNames: classNamesByStudent[party.id] ?? const <String>{},
+        ),
+    ]..sort((left, right) => left.name.compareTo(right.name));
+    return _StudentInvoiceProjection(periods: periods, rows: rows);
+  }
 
   InvoiceDashboardRow _buildStudentDashboardRow(
     _InvoicePartyRow party,
-    List<InvoiceTablePeriod> periods,
-  ) {
-    final entries = _studentInvoices(party);
+    List<InvoiceTablePeriod> periods, {
+    required List<DisplayedStudentInvoice> entries,
+    required Set<String> classNames,
+  }) {
     final byPeriod = <String, List<DisplayedStudentInvoice>>{
       for (final period in periods) period.key: [],
     };
     for (final entry in entries) {
+      // Archived invoices stay out of the table until they are asked for.
+      if (!invoiceVisibleInDashboard(
+        entry.invoice.invoiceStatus,
+        showArchived: _showArchived,
+      )) {
+        continue;
+      }
       for (final period in periods) {
         final inPeriod = _studentGrouping == InvoiceTableGrouping.term
             ? entry.termIndex == period.termIndex
@@ -619,13 +1003,8 @@ class InvoicingPageState extends State<InvoicingPage> {
       }
     }
     for (final periodEntries in byPeriod.values) {
-      periodEntries.sort((left, right) => left.date.compareTo(right.date));
+      periodEntries.sort(compareDisplayedStudentInvoices);
     }
-    final classNames = <String>{
-      for (final classDocument in classesCache.registry.values)
-        if (ClassData.fromJson(classDocument.data()!) case final classData)
-          if (classData.studentIds.contains(party.id)) classData.name,
-    };
     final rawRemarks = party.document.data()?['billingRemarks'];
     final invoiceRemarks = entries
         .map((entry) => entry.invoice.remarks.trim())
@@ -642,93 +1021,13 @@ class InvoicingPageState extends State<InvoicingPage> {
     );
   }
 
-  List<DisplayedStudentInvoice> _studentInvoices(_InvoicePartyRow party) {
-    final result = <DisplayedStudentInvoice>[];
-    final seenIds = <String>{};
-    final range = _effectiveStudentDateRange;
-    final terms = globalState?.terms ?? const <TermData>[];
-    for (
-      var termIndex = 0;
-      termIndex < studentAttendanceStore.invoicesData.length;
-      termIndex++
-    ) {
-      final invoice = studentAttendanceStore.invoicesData[termIndex][party.id];
-      if (invoice == null || !seenIds.add(invoice.invoiceId)) continue;
-      final fallbackDate = termIndex < terms.length
-          ? DateTime.fromMillisecondsSinceEpoch(terms[termIndex].termStartDate)
-          : range.start;
-      final date =
-          parseArchivedInvoiceDate(invoice.invoiceDateFormatted) ??
-          fallbackDate;
-      if (date.isBefore(range.start) || date.isAfter(range.end)) continue;
-      result.add(
-        DisplayedStudentInvoice(
-          invoice: invoice,
-          date: date,
-          termIndex: termIndex,
-          isManual: false,
-        ),
-      );
-    }
-
-    for (final document in studentInvoicesCache.registry.values) {
-      final data = document.data();
-      if (data == null) continue;
-      StudentInvoiceData invoice;
-      try {
-        invoice = StudentInvoiceData.fromJson(data);
-      } catch (_) {
-        continue;
-      }
-      if (seenIds.contains(invoice.invoiceId)) continue;
-      final studentId = data['studentId'];
-      final belongsToStudent =
-          studentId == party.id ||
-          (studentId == null && invoice.studentName == party.name);
-      if (!belongsToStudent) continue;
-      final isManual =
-          invoice.invoiceId.startsWith('MANUAL-') ||
-          invoice.terms.toLowerCase() == 'custom';
-      if (isManual && !_includeManualInvoices) continue;
-      final date = parseArchivedInvoiceDate(invoice.invoiceDateFormatted);
-      if (date == null ||
-          date.isBefore(range.start) ||
-          date.isAfter(range.end)) {
-        continue;
-      }
-      var termIndex = terms.indexWhere(
-        (term) => term.termName == invoice.terms,
-      );
-      if (termIndex < 0) {
-        termIndex = terms.indexWhere((term) {
-          final start = DateTime.fromMillisecondsSinceEpoch(term.termStartDate);
-          final end = DateTime.fromMillisecondsSinceEpoch(
-            term.hasEndDateSet
-                ? term.termEndDate
-                : range.end.millisecondsSinceEpoch,
-          );
-          return !date.isBefore(start) && !date.isAfter(end);
-        });
-      }
-      if (!seenIds.add(invoice.invoiceId)) continue;
-      result.add(
-        DisplayedStudentInvoice(
-          invoice: invoice,
-          date: date,
-          termIndex: termIndex < 0 ? null : termIndex,
-          isManual: isManual,
-        ),
-      );
-    }
-    return result;
-  }
-
   bool _studentDashboardRowIsVisible(InvoiceDashboardRow row) {
     final invoices = row.invoices.toList();
     if (_showOnlyUnpaid &&
         !invoices.any(
           (entry) =>
-              entry.invoice.invoiceStatus != InvoiceStatus.paymentReceived,
+              entry.invoice.invoiceStatus != InvoiceStatus.paymentReceived &&
+              !entry.invoice.invoiceStatus.isArchived,
         )) {
       return false;
     }
@@ -796,15 +1095,9 @@ class InvoicingPageState extends State<InvoicingPage> {
   }
 
   Future<void> _showAddFilterDialog() async {
-    final periods = buildInvoiceTablePeriods(
-      grouping: _studentGrouping,
-      range: _effectiveStudentDateRange,
-      terms: globalState?.terms ?? const <TermData>[],
-    );
-    final rows = [
-      for (final party in _eligibleStudentRows())
-        _buildStudentDashboardRow(party, periods),
-    ];
+    final projection = _studentProjectionCache ??= _buildStudentProjection();
+    final periods = projection.periods;
+    final rows = projection.rows;
     final amounts =
         rows
             .expand((row) => row.invoices)
@@ -855,6 +1148,7 @@ class InvoicingPageState extends State<InvoicingPage> {
     if (selected == null || !mounted) return;
     setState(() {
       _studentDateRange = selected;
+      _invalidateStudentProjection();
       _invoiceFilters.removeWhere(
         (filter) => filter.property == InvoiceFilterProperty.period,
       );
@@ -886,14 +1180,19 @@ class InvoicingPageState extends State<InvoicingPage> {
     await studentAttendanceStore.loadExistingInvoices(
       globalState: globalState!,
       studentCache: studentCache,
+      invoiceDocuments: studentInvoicesCache.registry,
     );
+    _invalidateStudentProjection();
     return studentCache.registry;
   }
 
   Future<Map<String, DocumentSnapshot<JSON>>> _loadTeacherTab() async {
     await classesCache.initAll(collection: firestore.collection('classes'));
     await teachersCache.initAll(
-      query: firestore.collection('users').where('role', isEqualTo: 'teacher'),
+      query: firestore
+          .collection('users')
+          .where('role', whereIn: const ['teacher', 'admin']),
+      force: true,
     );
     await teachersInvoiceCache.initAll(
       query: firestore
@@ -902,64 +1201,28 @@ class InvoicingPageState extends State<InvoicingPage> {
           .collection('invoices')
           .where('invoiceType', isEqualTo: 'teacher'),
     );
-    if (sessionsMap.isEmpty) await fetchUpdatedTeacherInvoices();
     return teachersCache.registry;
   }
 
-  List<_InvoicePartyRow> _visibleRows(String viewType) {
-    if (viewType == 'teacher') {
-      return [
-        for (final entry in teachersCache.registry.entries)
-          if (TeacherData.fromJson(entry.value.data()!) case final teacher)
-            if (invoiceNameMatchesSearch(teacher.name, _searchQuery))
-              _InvoicePartyRow(
-                id: entry.key,
-                name: teacher.name,
-                document: entry.value,
-              ),
-      ];
-    }
-
-    return [
-      for (final entry in studentCache.registry.entries)
-        if (StudentData.fromJson(entry.value.data()!) case final student)
-          if (invoiceNameMatchesSearch(student.name, _searchQuery) &&
-              (!isStudentCompletelyWithdrawn(
-                    entry.key,
-                    student,
-                    classesCache,
-                  ) ||
-                  (studentAttendanceStore.invoicesData.length >
-                          globalState!.currentTermNum &&
-                      studentAttendanceStore
-                          .invoicesData[globalState!.currentTermNum]
-                          .containsKey(entry.key))))
-            _InvoicePartyRow(
-              id: entry.key,
-              name: student.name,
-              document: entry.value,
-            ),
-    ];
-  }
-
-  DataRow _buildInvoiceRow(String viewType, _InvoicePartyRow row) {
-    final isStudent = viewType == 'student';
-    return DataRow2(
-      key: ValueKey('$viewType-${row.id}'),
-      cells: [
-        DataCell(
-          Text(row.name, style: body2),
-          onTap: isStudent
-              ? () => _showStudentInfo(row.id, row.document)
-              : null,
+  /// Teacher rows. The teacher view has no search box, so the student search
+  /// never hides teachers here.
+  List<_InvoicePartyRow> _visibleTeacherRows() => [
+    for (final entry in teachersCache.registry.entries)
+      if (TeacherData.fromJson(entry.value.data()!) case final teacher)
+        _InvoicePartyRow(
+          id: entry.key,
+          name: teacher.name,
+          document: entry.value,
         ),
-        ...generateCellsForInvoices(
-          studentData: isStudent ? row.document : null,
-          teacherData: isStudent ? null : row.document,
-        ),
-      ],
-    );
-  }
+  ]..sort((left, right) => left.name.compareTo(right.name));
+
+  DataRow _buildTeacherInvoiceRow(_InvoicePartyRow row) => DataRow2(
+    key: ValueKey('teacher-${row.id}'),
+    cells: [
+      DataCell(Text(row.name, style: body2)),
+      ..._teacherInvoiceCells(row),
+    ],
+  );
 
   void _scheduleSearch(String query) {
     _searchTimer?.cancel();
@@ -998,107 +1261,231 @@ class InvoicingPageState extends State<InvoicingPage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
-                  child: LayoutBuilder(
-                    builder: (context, constraints) => Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        SizedBox(
-                          width: max(180.0, constraints.maxWidth - 730),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(row.name, style: heading2),
-                              Text(invoice.invoiceId, style: body2),
-                            ],
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(row.name, style: heading2),
+                                Text(invoice.invoiceId, style: body2),
+                                Text(
+                                  'Generated ${DateFormat('d MMM yyyy, HH:mm:ss').format(invoice.lifecycle.generatedAt)}',
+                                  style: caption,
+                                ),
+                                Text(
+                                  invoice.lifecycle.issuedAt == null
+                                      ? 'Not issued yet'
+                                      : 'First issued ${DateFormat('d MMM yyyy, HH:mm:ss').format(invoice.lifecycle.issuedAt!)}',
+                                  style: caption,
+                                ),
+                                if (invoiceWasManuallyEdited(
+                                  studentInvoicesCache
+                                      .registry[invoice.invoiceId]
+                                      ?.data(),
+                                ))
+                                  Text(
+                                    'Edited manually · Refresh Invoices leaves it unchanged',
+                                    key: const ValueKey(
+                                      'invoice-details-manually-edited',
+                                    ),
+                                    style: caption,
+                                  ),
+                                if (invoice.lifecycle.issuedAt != null)
+                                  Text(
+                                    'Sent invoices cannot be edited',
+                                    key: const ValueKey(
+                                      'invoice-details-edit-locked',
+                                    ),
+                                    style: caption,
+                                  ),
+                              ],
+                            ),
                           ),
-                        ),
-                        AxisButton.text(
-                          key: const ValueKey('invoice-details-edit'),
-                          width: 104,
-                          height: 46,
-                          icon: Icons.edit_outlined,
-                          label: 'Edit',
-                          onPressed: () async {
-                            await showDialog<void>(
-                              context: dialogContext,
-                              builder: (_) => EditableInvoiceDialog(
-                                studentInvoiceData: invoice,
+                          IconButton(
+                            tooltip: 'Close invoice',
+                            onPressed: () => Navigator.of(dialogContext).pop(),
+                            icon: const Icon(Icons.close),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      SingleChildScrollView(
+                        key: const ValueKey('invoice-details-action-scroll'),
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          key: const ValueKey('invoice-details-action-row'),
+                          children: [
+                            // A sent invoice's lines are fixed; the
+                            // dialog, save helper and rules all refuse edits.
+                            Tooltip(
+                              message: invoice.lifecycle.issuedAt == null
+                                  ? ''
+                                  : 'Sent invoices cannot be edited',
+                              child: AxisButton.text(
+                                key: const ValueKey('invoice-details-edit'),
+                                width: 104,
+                                height: 46,
+                                icon: Icons.edit_outlined,
+                                label: 'Edit',
+                                onPressed: invoice.lifecycle.issuedAt != null
+                                    ? null
+                                    : () async {
+                                        await showDialog<void>(
+                                          context: dialogContext,
+                                          builder: (_) => EditableInvoiceDialog(
+                                            studentInvoiceData: invoice,
+                                          ),
+                                        );
+                                        final updated =
+                                            await _reloadStudentInvoice(
+                                              invoice,
+                                            );
+                                        if (!mounted || updated == null) {
+                                          return;
+                                        }
+                                        invoice = updated;
+                                        setDialogState(() {});
+                                        setState(() {});
+                                      },
                               ),
-                            );
-                            final updated = await _reloadStudentInvoice(
-                              invoice,
-                            );
-                            if (!mounted || updated == null) return;
-                            invoice = updated;
-                            setDialogState(() {});
-                            setState(() {});
-                          },
-                        ),
-                        AxisButton.text(
-                          key: const ValueKey('invoice-details-add-remarks'),
-                          width: 154,
-                          height: 46,
-                          icon: Icons.chat_bubble_outline,
-                          label: 'Add Remarks',
-                          onPressed: () => _showBillingRemarksDialog(row),
-                        ),
-                        AxisButton.text(
-                          key: const ValueKey('invoice-details-send'),
-                          width: 108,
-                          height: 46,
-                          icon: Icons.send_outlined,
-                          label: 'Send',
-                          onPressed: _activeMailBatchRun == null
-                              ? () => _sendDisplayedStudentInvoice(
+                            ),
+                            const SizedBox(width: 8),
+                            AxisButton.text(
+                              key: const ValueKey('invoice-details-duplicate'),
+                              width: 140,
+                              height: 46,
+                              icon: Icons.copy_outlined,
+                              label: 'Duplicate',
+                              onPressed: () async {
+                                final copy = await _duplicateStudentInvoice(
+                                  row: row,
+                                  invoice: invoice,
+                                );
+                                if (copy == null || !dialogContext.mounted) {
+                                  return;
+                                }
+                                // Show the copy in place of the original, so
+                                // it can be edited and sent from here.
+                                Navigator.of(dialogContext).pop();
+                                unawaited(
+                                  _showStudentInvoiceDetails(row, copy),
+                                );
+                              },
+                            ),
+                            AxisButton.text(
+                              key: const ValueKey(
+                                'invoice-details-add-remarks',
+                              ),
+                              width: 170,
+                              height: 46,
+                              icon: Icons.chat_bubble_outline,
+                              label: 'Add Remarks',
+                              onPressed: () => _showBillingRemarksDialog(row),
+                            ),
+                            const SizedBox(width: 8),
+                            // An archived invoice offers no way to send it.
+                            if (invoiceIsSendable(invoice.invoiceStatus)) ...[
+                              AxisButton.text(
+                                key: const ValueKey('invoice-details-send'),
+                                width: 108,
+                                height: 46,
+                                icon: Icons.send_outlined,
+                                label: 'Send',
+                                onPressed: !_submittingMailJob
+                                    ? () async {
+                                        await _sendDisplayedStudentInvoice(
+                                          row: row,
+                                          displayed: displayed,
+                                          invoice: invoice,
+                                        );
+                                        // Show the new status and issue date.
+                                        invoice =
+                                            await _reloadStudentInvoice(
+                                              invoice,
+                                            ) ??
+                                            invoice;
+                                        if (!mounted) return;
+                                        setDialogState(() {});
+                                        setState(() {});
+                                      }
+                                    : null,
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            AxisButton.text(
+                              key: const ValueKey('invoice-details-view-pdf'),
+                              width: 130,
+                              height: 46,
+                              icon: Icons.picture_as_pdf_outlined,
+                              label: 'View PDF',
+                              onPressed: () =>
+                                  _viewInvoicePdf(invoice.invoiceId),
+                            ),
+                            const SizedBox(width: 8),
+                            AxisButton.text(
+                              key: const ValueKey('invoice-details-delete'),
+                              width: 118,
+                              height: 46,
+                              icon: Icons.delete_outline,
+                              label: 'Delete',
+                              onPressed: () async {
+                                final deleted = await _deleteStudentInvoice(
                                   row: row,
                                   displayed: displayed,
                                   invoice: invoice,
-                                )
-                              : null,
-                        ),
-                        AxisDropdownButton<InvoiceStatus>(
-                          key: ValueKey(
-                            'invoice-status-${invoice.invoiceId}-${invoice.invoiceStatus.name}',
-                          ),
-                          width: 214,
-                          seaprateInitialSelectionEntry: false,
-                          initialSelection: invoice.invoiceStatus,
-                          entries: [
-                            for (final status in InvoiceStatus.values)
-                              (status.label, status),
-                          ],
-                          onSelected: (status) async {
-                            if (status == null ||
-                                status == invoice.invoiceStatus) {
-                              return;
-                            }
-                            await firestore
-                                .collection('global')
-                                .doc('archives')
-                                .collection('invoices')
-                                .doc(invoice.invoiceId)
-                                .update({'invoiceStatus': status.name});
-                            invoice =
-                                await _reloadStudentInvoice(invoice) ??
-                                _copyStudentInvoice(
-                                  invoice,
-                                  invoiceStatus: status,
                                 );
-                            _replaceStudentInvoice(invoice);
-                            if (!mounted) return;
-                            setDialogState(() {});
-                            setState(() {});
-                          },
+                                if (deleted && dialogContext.mounted) {
+                                  Navigator.of(dialogContext).pop();
+                                }
+                              },
+                            ),
+                            const SizedBox(width: 8),
+                            AxisDropdownButton<InvoiceStatus>(
+                              key: ValueKey(
+                                'invoice-status-${invoice.invoiceId}-${invoice.invoiceStatus.name}',
+                              ),
+                              width: 240,
+                              seaprateInitialSelectionEntry: false,
+                              initialSelection: invoice.invoiceStatus,
+                              entries: [
+                                for (final status in InvoiceStatus.values)
+                                  (status.label, status),
+                              ],
+                              onSelected: (status) async {
+                                if (status == null ||
+                                    status == invoice.invoiceStatus) {
+                                  return;
+                                }
+                                final invoiceReference = firestore
+                                    .collection('global')
+                                    .doc('archives')
+                                    .collection('invoices')
+                                    .doc(invoice.invoiceId);
+                                await transitionInvoiceStatus(
+                                  invoiceReference,
+                                  status,
+                                  source: 'billing_dashboard_status_selector',
+                                );
+                                invoice =
+                                    await _reloadStudentInvoice(invoice) ??
+                                    _copyStudentInvoice(
+                                      invoice,
+                                      invoiceStatus: status,
+                                    );
+                                _replaceStudentInvoice(invoice);
+                                if (!mounted) return;
+                                setDialogState(() {});
+                                setState(() {});
+                              },
+                            ),
+                          ],
                         ),
-                        IconButton(
-                          tooltip: 'Close invoice',
-                          onPressed: () => Navigator.of(dialogContext).pop(),
-                          icon: const Icon(Icons.close),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
                 Divider(
@@ -1108,8 +1495,19 @@ class InvoicingPageState extends State<InvoicingPage> {
                 Expanded(
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.all(20),
+                    // An unsent invoice shows the due date its first send
+                    // will give it.
                     child: StudentInvoiceWidget(
-                      studentInvoiceData: invoice,
+                      studentInvoiceData:
+                          invoice.lifecycle.issuedAt == null &&
+                              invoice.lifecycle.issueCount == 0
+                          ? _copyStudentInvoice(
+                              invoice,
+                              dueDateFormatted: doc.invoiceDueDateForFirstSend(
+                                DateTime.now(),
+                              ),
+                            )
+                          : invoice,
                       total: invoice.amtPayable,
                     ),
                   ),
@@ -1127,30 +1525,250 @@ class InvoicingPageState extends State<InvoicingPage> {
     required DisplayedStudentInvoice displayed,
     required StudentInvoiceData invoice,
   }) async {
+    if (_submittingMailJob) return;
+    final current = await _reloadStudentInvoiceById(invoice.invoiceId);
+    if (current == null) return;
+    final student = StudentData.fromJson(row.document.data()!);
+    final issued = _studentInvoiceIsIssued(current);
+    final decision = await _confirmInvoiceSend(
+      allowMessage: true,
+      title: 'Send invoice ${current.invoiceId} to ${row.name}',
+      items: <InvoiceSendItem>[
+        InvoiceSendItem(
+          invoiceId: current.invoiceId,
+          recipientName: row.name,
+          recipientEmail: student.email,
+          amount: current.amtPayable,
+          problem: current.invoiceStatus.isArchived
+              ? 'the invoice is archived'
+              : current.amtPayable <= 0
+              ? 'the invoice bills nothing'
+              : isValidInvoiceEmail(student.email)
+              ? null
+              : 'the student has no valid email address',
+        ),
+      ],
+      warnings: <String>[
+        if (issued)
+          _sendHistoryWarning(
+            issuedAt: current.lifecycle.issuedAt,
+            issueCount: current.lifecycle.issueCount,
+            status: current.invoiceStatus,
+          ),
+      ],
+    );
+    if (decision == null) return;
+    await _submitInvoiceMailJob(
+      kind: InvoiceMailJobKind.student,
+      period: 'Invoice ${current.invoiceId}',
+      targets: <InvoiceMailTarget>[
+        InvoiceMailTarget(invoiceId: current.invoiceId, recipientId: row.id),
+      ],
+      note: decision.message,
+      resend: issued,
+    );
+    _invalidateStudentProjection();
+    if (mounted) setState(() {});
+  }
+
+  Future<DisplayedStudentInvoice?> _duplicateStudentInvoice({
+    required InvoiceDashboardRow row,
+    required StudentInvoiceData invoice,
+  }) async {
+    try {
+      final copy = await duplicateAsManualStudentInvoice(
+        invoices: firestore
+            .collection('global')
+            .doc('archives')
+            .collection('invoices'),
+        source: invoice,
+        student: StudentData.fromJson(row.document.data()!),
+        studentId: row.id,
+      );
+      studentInvoicesCache.registry[copy.invoiceId] = await _invoiceReference(
+        copy.invoiceId,
+      ).get();
+      _invalidateStudentProjection();
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Created manual invoice ${copy.invoiceId} from '
+              '${invoice.invoiceId}. It has not been sent.',
+            ),
+          ),
+        );
+      }
+      return DisplayedStudentInvoice(
+        invoice: copy,
+        date: copy.lifecycle.generatedAt,
+        isManual: true,
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not duplicate ${invoice.invoiceId}: $error'),
+          ),
+        );
+      }
+      return null;
+    }
+  }
+
+  Future<bool> _deleteStudentInvoice({
+    required InvoiceDashboardRow row,
+    required DisplayedStudentInvoice displayed,
+    required StudentInvoiceData invoice,
+  }) async {
+    final choice = await _confirmInvoiceDeletion(invoice.invoiceStatus);
+    if (choice == null) return false;
+
+    final student = StudentData.fromJson(row.document.data()!);
+    if (choice == _InvoiceDeleteChoice.deleteAndNotify) {
+      final correctionSent = await _sendInvoiceCorrectionEmail(
+        recipient: student.email,
+        invoiceId: invoice.invoiceId,
+      );
+      if (!correctionSent) return false;
+    }
+
+    final invoiceReference = firestore
+        .collection('global')
+        .doc('archives')
+        .collection('invoices')
+        .doc(invoice.invoiceId);
+    final batch = firestore.batch()..delete(invoiceReference);
+
     final termIndex = displayed.termIndex;
     if (!displayed.isManual && termIndex != null) {
-      await _startInvoiceMailBatch(<_InvoiceMailJob>[
-        _studentInvoiceJob(
-          studentId: row.id,
-          invoice: invoice,
-          termIndex: termIndex,
-        ),
-      ]);
-      return;
+      final unlink = <Object, Object?>{};
+      if (termIndex < student.invoiceIds.length &&
+          student.invoiceIds[termIndex] == invoice.invoiceId) {
+        unlink['invoiceIds'] = List<String?>.from(student.invoiceIds)
+          ..[termIndex] = null;
+      }
+      final supplemental = student.supplementalInvoiceIds[invoice.terms];
+      if (supplemental != null && supplemental.contains(invoice.invoiceId)) {
+        final remaining = [...supplemental]..remove(invoice.invoiceId);
+        unlink[FieldPath(['supplementalInvoiceIds', invoice.terms])] =
+            remaining.isEmpty ? FieldValue.delete() : remaining;
+      }
+      if (unlink.isNotEmpty) {
+        batch.update(row.document.reference, <Object, Object?>{
+          ...unlink,
+          if (StudentAttendanceStore.containsRegistrationFee(invoice.entries))
+            'registrationFeeInvoiced': false,
+        });
+      }
     }
-    final student = StudentData.fromJson(row.document.data()!);
-    await sendInvoiceEmail(
-      student.email,
-      StudentInvoiceWidget(
-        showFonts: false,
-        studentInvoiceData: invoice,
-        total: invoice.amtPayable,
+
+    await batch.commit();
+
+    studentInvoicesCache.registry.remove(invoice.invoiceId);
+    for (final termInvoices in studentAttendanceStore.invoicesData) {
+      for (final invoices in termInvoices.values) {
+        invoices.removeWhere(
+          (current) => current.invoiceId == invoice.invoiceId,
+        );
+      }
+      termInvoices.removeWhere((_, invoices) => invoices.isEmpty);
+    }
+    _invalidateStudentProjection();
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Invoice ${invoice.invoiceId} deleted.')),
+      );
+    }
+    return true;
+  }
+
+  Future<_InvoiceDeleteChoice?> _confirmInvoiceDeletion(
+    InvoiceStatus status,
+  ) async {
+    final offersCorrection = invoiceDeletionOffersCorrectionEmail(status);
+    return showDialog<_InvoiceDeleteChoice>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('invoice-delete-confirmation'),
+        backgroundColor: AxisColors.blackPurple30,
+        title: Text('Delete invoice', style: heading2),
+        content: Text(invoiceDeletionPrompt(status), style: body2),
+        actions: [
+          // Cancel is always offered: before, answering "No" to the
+          // correction email question still deleted a sent invoice.
+          AxisButton.text(
+            key: const ValueKey('invoice-delete-no'),
+            label: 'Cancel',
+            onPressed: () => Navigator.of(dialogContext).pop(),
+          ),
+          if (offersCorrection)
+            AxisButton.text(
+              key: const ValueKey('invoice-delete-without-email'),
+              label: 'Delete only',
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(_InvoiceDeleteChoice.delete),
+            ),
+          AxisButton.text(
+            key: const ValueKey('invoice-delete-yes'),
+            label: offersCorrection ? 'Delete and email' : 'Delete',
+            isHighlighted: true,
+            onPressed: () => Navigator.of(dialogContext).pop(
+              offersCorrection
+                  ? _InvoiceDeleteChoice.deleteAndNotify
+                  : _InvoiceDeleteChoice.delete,
+            ),
+          ),
+        ],
       ),
-      context,
-      timestampLabel: 'Manual Invoice ${invoice.invoiceDateFormatted}',
-      invoiceId: invoice.invoiceId,
-      recipientName: row.name,
     );
+  }
+
+  Future<bool> _sendInvoiceCorrectionEmail({
+    required String recipient,
+    required String invoiceId,
+  }) async {
+    try {
+      final idToken = await auth.currentUser?.getIdToken();
+      if (idToken == null || idToken.isEmpty) {
+        throw StateError('Please sign in again before sending email.');
+      }
+      final response = await makeRequest(
+        url:
+            'https://axis-server-850501828016.asia-southeast1.run.app/api/invoices/correction',
+        body: jsonEncode(<String, Object?>{
+          'recipient': recipient,
+          'invoiceId': invoiceId,
+        }).toJS,
+        headers: <String, String>{
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $idToken',
+        },
+      );
+      if (!response.ok || response.body?['delivered'] != true) {
+        final error = response.body?['error'];
+        throw StateError(
+          error is Map
+              ? error['message']?.toString() ?? 'Correction email failed.'
+              : 'Correction email failed.',
+        );
+      }
+      return true;
+    } catch (error, stackTrace) {
+      debugPrint('Invoice correction email failed: $error\n$stackTrace');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The correction email could not be sent. The invoice was not deleted.',
+            ),
+          ),
+        );
+      }
+      return false;
+    }
   }
 
   Future<void> _showBillingRemarksDialog(InvoiceDashboardRow row) async {
@@ -1169,21 +1787,21 @@ class InvoicingPageState extends State<InvoicingPage> {
             minLines: 3,
             maxLines: 6,
             style: body2,
-            decoration: const InputDecoration(
+            decoration: axisInputDecoration(
               hintText: 'Add student billing remarks',
-              border: OutlineInputBorder(),
             ),
           ),
         ),
         actions: [
-          TextButton(
+          AxisButton.text(
+            label: 'Cancel',
             onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
           ),
-          FilledButton(
+          AxisButton.text(
             key: const ValueKey('invoice-details-save-remarks'),
+            label: 'Save',
+            isHighlighted: true,
             onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Save'),
           ),
         ],
       ),
@@ -1199,13 +1817,12 @@ class InvoicingPageState extends State<InvoicingPage> {
 
   Future<StudentInvoiceData?> _reloadStudentInvoice(
     StudentInvoiceData current,
+  ) => _reloadStudentInvoiceById(current.invoiceId);
+
+  Future<StudentInvoiceData?> _reloadStudentInvoiceById(
+    String invoiceId,
   ) async {
-    final document = await firestore
-        .collection('global')
-        .doc('archives')
-        .collection('invoices')
-        .doc(current.invoiceId)
-        .get();
+    final document = await _invoiceReference(invoiceId).get();
     if (!document.exists || document.data() == null) return null;
     studentInvoicesCache.registry[document.id] = document;
     final updated = StudentInvoiceData.fromJson(document.data()!);
@@ -1215,47 +1832,43 @@ class InvoicingPageState extends State<InvoicingPage> {
 
   void _replaceStudentInvoice(StudentInvoiceData updated) {
     for (final termInvoices in studentAttendanceStore.invoicesData) {
-      for (final entry in termInvoices.entries) {
-        if (entry.value.invoiceId == updated.invoiceId) {
-          termInvoices[entry.key] = updated;
+      for (final invoices in termInvoices.values) {
+        for (var i = 0; i < invoices.length; i++) {
+          if (invoices[i].invoiceId == updated.invoiceId) {
+            invoices[i] = updated;
+          }
         }
       }
     }
+    _invalidateStudentProjection();
   }
 
   StudentInvoiceData _copyStudentInvoice(
     StudentInvoiceData source, {
     InvoiceStatus? invoiceStatus,
+    String? invoiceId,
+    String? dueDateFormatted,
   }) => StudentInvoiceData(
     invoiceDateFormatted: source.invoiceDateFormatted,
     address: source.address,
     amtPayable: source.amtPayable,
     remarks: source.remarks,
-    dueDateFormatted: source.dueDateFormatted,
+    dueDateFormatted: dueDateFormatted ?? source.dueDateFormatted,
     entries: source.entries,
-    invoiceId: source.invoiceId,
+    invoiceId: invoiceId ?? source.invoiceId,
     parentName: source.parentName,
     studentName: source.studentName,
     invoiceStatus: invoiceStatus ?? source.invoiceStatus,
     terms: source.terms,
+    lifecycle: source.lifecycle,
   );
 
   Future<void> _showStudentInfo(
     String studentId,
     DocumentSnapshot<JSON> studentDocument,
   ) async {
-    await teachersCache.initAll(
-      query: firestore.collection('users').where('role', isEqualTo: 'teacher'),
-    );
-    classIdToTeacherNameMap.clear();
-    for (final teacherDocument in teachersCache.registry.values) {
-      final teacher = TeacherData.fromJson(teacherDocument.data()!);
-      for (final classId in teacher.classIds) {
-        classIdToTeacherNameMap[classId] = teacher.name;
-      }
-    }
     if (!mounted) return;
-    await showDialog(
+    final changed = await showDialog<bool>(
       context: context,
       builder: (_) => StudentInfoDialog(
         studentId: studentId,
@@ -1263,59 +1876,128 @@ class InvoicingPageState extends State<InvoicingPage> {
         classIdToTeacherNameMap: classIdToTeacherNameMap,
       ),
     );
+    if (changed == true) {
+      studentCache.registry[studentId] = await firestore
+          .collection('users')
+          .doc(studentId)
+          .get();
+      _invalidateStudentProjection();
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _showManualInvoiceDialog() async {
     await studentCache.initAll(
       query: firestore.collection('users').where('role', isEqualTo: 'student'),
     );
+    await classesCache.initAll(collection: firestore.collection('classes'));
     if (!mounted) return;
 
-    final students =
-        studentCache.registry.values
-            .map((document) => StudentData.fromJson(document.data()!))
-            .toList()
-          ..sort((left, right) => left.name.compareTo(right.name));
+    final classNames = <String>[];
+    final classNamesByStudentId = <String, Set<String>>{};
+    for (final document in classesCache.registry.values) {
+      final classData = ClassData.fromJson(document.data()!);
+      classNames.add(classData.name);
+      for (final studentId in classData.studentIds) {
+        classNamesByStudentId
+            .putIfAbsent(studentId, () => <String>{})
+            .add(classData.name);
+      }
+    }
+
+    // The dialog hands back the StudentData it was given, so the ID is looked
+    // up by identity. Emails are not unique enough to identify a student.
+    final studentIds = Map<StudentData, String>.identity();
+    final studentsById = <String, StudentData>{};
+    for (final entry in studentCache.registry.entries) {
+      final student = StudentData.fromJson(entry.value.data()!);
+      studentIds[student] = entry.key;
+      studentsById[entry.key] = student;
+    }
+    final students = studentIds.keys.toList()
+      ..sort((left, right) => left.name.compareTo(right.name));
+    // Two or more selected rows invoice those students together.
+    final selectedStudents = [
+      for (final studentId in _selectedStudentIds.value)
+        ?studentsById[studentId],
+    ]..sort((left, right) => left.name.compareTo(right.name));
 
     await showDialog<void>(
       context: context,
       barrierDismissible: true,
       builder: (_) => ManualInvoiceDialog(
         students: students,
-        onSend: (student, invoice) async {
-          final sent = await sendInvoiceEmail(
-            student.email,
-            StudentInvoiceWidget(
-              showFonts: false,
-              studentInvoiceData: invoice,
-              total: invoice.amtPayable,
-            ),
-            context,
-            timestampLabel: 'Manual Invoice ${invoice.invoiceDateFormatted}',
-            invoiceId: invoice.invoiceId,
-            recipientName: student.name,
-          );
-          if (!sent) return false;
-          final reference = firestore
+        bulkStudents: selectedStudents.length > 1
+            ? selectedStudents
+            : const <StudentData>[],
+        classNames: classNames,
+        enrolledClassNamesOf: (student) =>
+            classNamesByStudentId[studentIds[student]] ?? const <String>{},
+        onSend: (drafts) async {
+          if (_submittingMailJob) return false;
+          final invalidEmails = [
+            for (final draft in drafts)
+              if (!isValidInvoiceEmail(draft.student.email))
+                '${draft.student.name} ("${draft.student.email}")',
+          ];
+          if (invalidEmails.isNotEmpty) {
+            await _showMailJobProblem(
+              'No invoices were created',
+              'These students have no valid email address.',
+              invalidEmails,
+            );
+            return false;
+          }
+          final invoices = firestore
               .collection('global')
               .doc('archives')
-              .collection('invoices')
-              .doc(invoice.invoiceId);
-          await reference.set(
-            invoice.toJson()
-              ..['studentId'] = studentCache.registry.entries
-                  .where(
-                    (entry) =>
-                        StudentData.fromJson(entry.value.data()!).email ==
-                        student.email,
-                  )
-                  .map((entry) => entry.key)
-                  .firstOrNull,
+              .collection('invoices');
+          final targets = <InvoiceMailTarget>[];
+          for (final draft in drafts) {
+            final studentId = studentIds[draft.student];
+            if (studentId == null) return false;
+            var invoiceToSend = draft.invoice;
+            var reference = invoices.doc(draft.invoice.invoiceId);
+            final existing = (await reference.get()).data();
+            // A retry after a failed send overwrites the unsent draft it
+            // created, with any edits, instead of adding a second invoice.
+            final isRetry =
+                existing != null &&
+                existing['studentId'] == studentId &&
+                !invoiceIsIssued(existing);
+            if (existing != null && !isRetry) {
+              reference = await newInvoiceDocumentReference(invoices);
+              invoiceToSend = _copyStudentInvoice(
+                draft.invoice,
+                invoiceId: reference.id,
+              );
+            }
+            await reference.set(
+              invoiceToSend.toJson()..['studentId'] = studentId,
+            );
+            studentInvoicesCache.registry[reference.id] = await reference.get();
+            targets.add(
+              InvoiceMailTarget(
+                invoiceId: reference.id,
+                recipientId: studentId,
+              ),
+            );
+          }
+          _invalidateStudentProjection();
+          if (!mounted) return false;
+          final jobId = await _submitInvoiceMailJob(
+            kind: InvoiceMailJobKind.student,
+            period: targets.length == 1
+                ? 'Manual invoice ${targets.single.invoiceId}'
+                : 'Manual invoices for ${targets.length} students',
+            targets: targets,
           );
-          studentInvoicesCache.registry[invoice.invoiceId] = await reference
-              .get();
+          if (jobId != null && targets.length > 1) {
+            _selectedStudentIds.value = <String>{};
+          }
+          _invalidateStudentProjection();
           if (mounted) setState(() {});
-          return true;
+          return jobId != null;
         },
       ),
     );
@@ -1368,482 +2050,358 @@ class InvoicingPageState extends State<InvoicingPage> {
     return '$month/$y';
   }
 
-  String studentRemarksFieldKey({
-    required int termIndex,
-    required String studentId,
-  }) => '$studentId::$termIndex';
+  List<DataCell> _teacherInvoiceCells(_InvoicePartyRow row) {
+    final teacher = TeacherData.fromJson(row.document.data()!);
+    return <DataCell>[
+      for (final monthId in generateMonthIds())
+        _teacherInvoiceCell(row, teacher, monthId),
+    ];
+  }
 
-  TextEditingController getStudentRemarksController({
-    required String fieldKey,
-    String initialText = '',
-    bool syncExistingText = false,
-  }) {
-    final existing = studentRemarksControllers[fieldKey];
-    if (existing != null) {
-      if (syncExistingText && existing.text != initialText) {
-        existing.text = initialText;
-      }
-      return existing;
+  DataCell _teacherInvoiceCell(
+    _InvoicePartyRow row,
+    TeacherData teacher,
+    String monthId,
+  ) {
+    final invoiceId = teacher.invoiceIds[monthId];
+    final document = invoiceId == null
+        ? null
+        : teachersInvoiceCache.registry[invoiceId];
+    final data = document?.data();
+    if (invoiceId == null || document == null || data == null) {
+      return const DataCell(Text(''));
     }
-
-    final controller = TextEditingController(text: initialText);
-    studentRemarksControllers[fieldKey] = controller;
-    return controller;
-  }
-
-  Widget buildStudentRemarksField({
-    required int termIndex,
-    required String studentId,
-    StudentInvoiceData? studentInvData,
-  }) {
-    final fieldKey = studentRemarksFieldKey(
-      termIndex: termIndex,
-      studentId: studentId,
+    final invoice = TeacherInvoiceData.fromJson(data);
+    final sessions = invoice.entries.fold(
+      0,
+      (total, entry) => total + entry.qty,
     );
-    final hasInvoice = studentInvData != null;
-
-    return SizedBox(
-      width: 180,
-      child: TextField(
-        key: ValueKey('remarks-$fieldKey'),
-        controller: getStudentRemarksController(
-          fieldKey: fieldKey,
-          initialText: studentInvData?.remarks ?? '',
-          syncExistingText: hasInvoice,
+    final issued = invoiceIsIssued(data);
+    final mismatch = _teacherInvoiceMismatches[invoiceId];
+    return DataCell(
+      Center(
+        child: Container(
+          key: ValueKey('teacher-invoice-$invoiceId'),
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          width: 510,
+          height: 100,
+          child: Row(
+            children: [
+              const SizedBox(width: 10),
+              RichText(
+                text: TextSpan(
+                  text: '$sessions sessions${issued ? ' · sent' : ''}\n',
+                  style: body2.copyWith(
+                    fontSize: body2.fontSize! - 4,
+                    color: body2.color?.withValues(alpha: 0.7),
+                  ),
+                  children: [
+                    TextSpan(text: '\$${invoice.amtDue.toStringAsFixed(2)}'),
+                  ],
+                ),
+              ),
+              if (mismatch != null) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: mismatch,
+                  child: const Icon(
+                    Icons.warning_amber_rounded,
+                    color: Colors.amber,
+                  ),
+                ),
+              ],
+              const SizedBox(width: 20),
+              AxisDropdownButton<InvoiceStatus>(
+                key: ValueKey(
+                  'teacher-invoice-status-$invoiceId-${invoice.invoiceStatus.name}',
+                ),
+                width: 230,
+                entries: [
+                  for (final status in InvoiceStatus.values)
+                    (status.label, status),
+                ],
+                seaprateInitialSelectionEntry: false,
+                initalLabel: invoice.invoiceStatus.label,
+                initialSelection: invoice.invoiceStatus,
+                onSelected: (invoiceStatus) async {
+                  if (invoiceStatus == null ||
+                      invoiceStatus == invoice.invoiceStatus) {
+                    return;
+                  }
+                  await transitionInvoiceStatus(
+                    document.reference,
+                    invoiceStatus,
+                    source: 'teacher_status_selector',
+                  );
+                  teachersInvoiceCache.registry[invoiceId] = await document
+                      .reference
+                      .get();
+                  if (!mounted) return;
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Status updated!')),
+                  );
+                },
+              ),
+              const Spacer(),
+              // An archived invoice offers no way to send it.
+              if (invoiceIsSendable(invoice.invoiceStatus))
+                AxisButton.text(
+                  key: ValueKey('teacher-invoice-send-$invoiceId'),
+                  width: 120,
+                  height: 60,
+                  icon: Icons.send,
+                  label: 'Send',
+                  onPressed: !_submittingMailJob && invoice.amtDue > 0
+                      ? () => _sendTeacherInvoice(
+                          teacherId: row.id,
+                          teacher: teacher,
+                          monthId: monthId,
+                        )
+                      : null,
+                ),
+            ],
+          ),
         ),
-        style: body2,
-        readOnly: !hasInvoice,
-        decoration: InputDecoration(
-          hint: Text(
-            hasInvoice ? 'Remarks' : 'No invoice yet',
-            style: body2.copyWith(
-              color: AxisColors.blackPurple20.withValues(alpha: 0.5),
-            ),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderSide: BorderSide(
-              color: hasInvoice
-                  ? AxisColors.lilacPurple20
-                  : AxisColors.blackPurple20.withValues(alpha: 0.35),
-            ),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderSide: BorderSide(
-              color: hasInvoice
-                  ? AxisColors.lilacPurple50.withValues(alpha: 0.7)
-                  : AxisColors.blackPurple20.withValues(alpha: 0.35),
-            ),
-          ),
-        ),
-        onChanged: hasInvoice
-            ? (text) {
-                scheduleSaveStudentRemarks(
-                  termIndex: termIndex,
-                  studentId: studentId,
-                  fieldKey: fieldKey,
-                  remarks: text,
-                );
-              }
-            : null,
       ),
-    );
-  }
-
-  Future<void> saveStudentRemarks({
-    required int termIndex,
-    required String studentId,
-    required String remarks,
-  }) async {
-    final current = studentAttendanceStore.invoicesData[termIndex][studentId];
-    if (current == null || current.remarks == remarks) return;
-
-    await firestore
-        .collection('global')
-        .doc('archives')
-        .collection('invoices')
-        .doc(current.invoiceId)
-        .update({
-          'remarks': remarks,
-        });
-
-    studentAttendanceStore.invoicesData[termIndex][studentId] =
-        StudentInvoiceData(
-          invoiceDateFormatted: current.invoiceDateFormatted,
-          address: current.address,
-          amtPayable: current.amtPayable,
-          remarks: remarks,
-          dueDateFormatted: current.dueDateFormatted,
-          entries: current.entries,
-          invoiceId: current.invoiceId,
-          parentName: current.parentName,
-          studentName: current.studentName,
-          invoiceStatus: current.invoiceStatus,
-          terms: current.terms,
+      onTap: () async {
+        final current = await document.reference.get();
+        if (!current.exists || current.data() == null || !mounted) return;
+        teachersInvoiceCache.registry[invoiceId] = current;
+        final teacherInvData = TeacherInvoiceData.fromJson(
+          current.data()!,
+        ).withAgencyDetailsFromTeacher(teacher);
+        await showDialog(
+          context: context,
+          builder: (_) => Center(
+            child: SizedBox(
+              width: MediaQuery.of(context).size.width * 0.7,
+              height: MediaQuery.of(context).size.height * 0.85,
+              child: SingleChildScrollView(
+                child: TeacherInvoiceWidget(
+                  teacherInvoiceData: teacherInvData,
+                  total: teacherInvData.amtDue,
+                ),
+              ),
+            ),
+          ),
         );
-  }
-
-  void scheduleSaveStudentRemarks({
-    required int termIndex,
-    required String studentId,
-    required String fieldKey,
-    required String remarks,
-  }) {
-    studentRemarksSaveTimers[fieldKey]?.cancel();
-    studentRemarksSaveTimers[fieldKey] = Timer(
-      const Duration(milliseconds: 500),
-      () async {
-        try {
-          await saveStudentRemarks(
-            termIndex: termIndex,
-            studentId: studentId,
-            remarks: remarks,
-          );
-        } catch (e, st) {
-          print('Error saving student invoice remarks: $e\n$st');
-        }
+        if (mounted) setState(() {});
       },
     );
   }
 
-  List<DataCell> generateCellsForInvoices({
-    DocumentSnapshot<JSON>? studentData,
-    DocumentSnapshot<JSON>? teacherData,
-  }) {
-    final List<DataCell> res = [];
-    if (studentData != null) {
-      for (int i = 0; i < globalState!.terms.length; i++) {
-        final studentInvData =
-            studentAttendanceStore.invoicesData[i][studentData.id];
-        res.add(
-          DataCell(
-            Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                width: 770,
-                height: 100,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: studentInvData != null
-                      ? [
-                          const SizedBox(width: 10),
-                          Text(
-                            "\$${studentInvData.amtPayable.toStringAsFixed(2)}",
-                            style: body2,
-                          ),
-                          const SizedBox(width: 10),
-                          buildStudentRemarksField(
-                            termIndex: i,
-                            studentId: studentData.id,
-                            studentInvData: studentInvData,
-                          ),
-                          const Spacer(),
-                          AxisButton.text(
-                            width: 100,
-                            height: 60,
-                            icon: Icons.edit,
-                            label: 'Edit',
-                            onPressed: () async {
-                              if (context.mounted) {
-                                await showDialog(
-                                  context: context,
-                                  builder: (_) => EditableInvoiceDialog(
-                                    studentInvoiceData: studentInvData,
-                                    teacherInvoiceData: null,
-                                  ),
-                                );
-
-                                final updatedDoc = await firestore
-                                    .collection('global')
-                                    .doc('archives')
-                                    .collection('invoices')
-                                    .doc(studentInvData.invoiceId)
-                                    .get();
-                                studentAttendanceStore
-                                        .invoicesData[i][studentData.id] =
-                                    StudentInvoiceData.fromJson(
-                                      updatedDoc.data()!,
-                                    );
-                                setState(() {});
-                              }
-                            },
-                          ),
-                          const SizedBox(width: 16),
-                          AxisDropdownButton<InvoiceStatus>(
-                            width: 270,
-                            seaprateInitialSelectionEntry: false,
-                            entries: [
-                              for (final status in InvoiceStatus.values)
-                                (status.label, status),
-                            ],
-                            initalLabel: studentAttendanceStore
-                                .invoicesData[i][studentData.id]!
-                                .invoiceStatus
-                                .label,
-                            initialSelection: studentAttendanceStore
-                                .invoicesData[i][studentData.id]!
-                                .invoiceStatus,
-                            onSelected: (invoiceStatus) async {
-                              if (invoiceStatus != null) {
-                                await firestore
-                                    .collection('global')
-                                    .doc('archives')
-                                    .collection('invoices')
-                                    .doc(
-                                      studentAttendanceStore
-                                          .invoicesData[i][studentData.id]!
-                                          .invoiceId,
-                                    )
-                                    .update({
-                                      'invoiceStatus': invoiceStatus.name,
-                                    });
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text('Status updated!')),
-                                  );
-                                }
-                              }
-                            },
-                          ),
-                          const SizedBox(width: 16),
-                          AxisButton.text(
-                            width: 140,
-                            height: 60,
-                            icon: Icons.send,
-                            label: 'Send',
-                            onPressed: _activeMailBatchRun == null
-                                ? () => _sendStudentInvoice(
-                                    studentId: studentData.id,
-                                    invoice: studentAttendanceStore
-                                        .invoicesData[i][studentData.id]!,
-                                    termIndex: i,
-                                  )
-                                : null,
-                          ),
-                        ]
-                      : [
-                          const SizedBox(width: 10),
-                          buildStudentRemarksField(
-                            termIndex: i,
-                            studentId: studentData.id,
-                          ),
-                          const SizedBox(width: 16),
-                          Text('No Invoice', style: body2),
-                        ],
+  /// Sends [targets] through a server mail job. Every invoice is read
+  /// afresh and fingerprinted, so the server sends exactly what was checked
+  /// here and refuses anything that changes in between. Returns the job ID,
+  /// or null when nothing was submitted.
+  Future<String?> _submitInvoiceMailJob({
+    required InvoiceMailJobKind kind,
+    required String period,
+    required List<InvoiceMailTarget> targets,
+    List<String> notes = const <String>[],
+    String? note,
+    bool resend = false,
+  }) async {
+    if (_submittingMailJob || targets.isEmpty) return null;
+    setState(() => _submittingMailJob = true);
+    final progress = ValueNotifier<String>(
+      'Checking ${targets.length} invoices…',
+    );
+    var progressOpen = true;
+    unawaited(
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => AlertDialog(
+          backgroundColor: AxisColors.blackPurple30,
+          content: Row(
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 20),
+              Expanded(
+                child: ValueListenableBuilder<String>(
+                  valueListenable: progress,
+                  builder: (_, text, _) => Text(text, style: body2),
                 ),
               ),
+            ],
+          ),
+        ),
+      ).whenComplete(() => progressOpen = false),
+    );
+    void closeProgress() {
+      if (progressOpen && mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        progressOpen = false;
+      }
+    }
+
+    try {
+      final drafts = <InvoiceMailDraft>[];
+      final problems = <String>[];
+      for (var start = 0; start < targets.length; start += 10) {
+        final batch = targets.sublist(start, min(start + 10, targets.length));
+        final results = await Future.wait(
+          <Future<({InvoiceMailDraft? draft, String? problem})>>[
+            for (final target in batch)
+              draftInvoiceMail(kind, target, note: note, resend: resend),
+          ],
+        );
+        for (final (index, result) in results.indexed) {
+          if (result.draft != null) {
+            drafts.add(result.draft!);
+          } else {
+            problems.add('${batch[index].invoiceId}: ${result.problem}');
+          }
+        }
+        progress.value =
+            'Checked ${min(start + 10, targets.length)} of ${targets.length} invoices…';
+      }
+      if (problems.isNotEmpty) {
+        closeProgress();
+        await _showMailJobProblem(
+          'Nothing was sent',
+          'These invoices changed or cannot be sent. Review the list and try again.',
+          problems,
+        );
+        return null;
+      }
+      progress.value = 'Handing ${drafts.length} invoices to the server…';
+      final jobId = newInvoiceMailJobId();
+      final response = await callInvoiceMailJobApi(
+        '',
+        body: <String, Object?>{
+          'version': 1,
+          'jobId': jobId,
+          'kind': kind.name,
+          'period': period.length > 100 ? period.substring(0, 100) : period,
+          'notes': <String>[
+            for (final line in notes.take(10))
+              line.length > 500 ? line.substring(0, 500) : line,
+          ],
+          'items': <Object?>[for (final draft in drafts) draft.toJson()],
+        },
+      );
+      closeProgress();
+      if (!response.ok) {
+        final details = response.errorDetails;
+        await _showMailJobProblem(
+          'Nothing was sent',
+          response.errorMessage ?? 'The server refused the request.',
+          <String>[
+            if (details is List)
+              for (final detail in details)
+                if (detail is Map)
+                  '${detail['invoiceId']}: ${detail['reason']}',
+          ],
+          activeJobId: response.errorCode == 'job_active' && details is Map
+              ? details['jobId']?.toString()
+              : null,
+        );
+        return null;
+      }
+      if (mounted) {
+        final launchError = response.body?['launchError'];
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 8),
+              content: Text(
+                launchError is String
+                    ? launchError
+                    : drafts.length == 1
+                    ? 'The server is sending invoice ${drafts.single.invoiceId}. '
+                          'Progress is in Mail Reports.'
+                    : 'The server is sending ${drafts.length} invoices. You can '
+                          'close this page; progress is in Mail Reports.',
+              ),
             ),
-            onTap: studentInvData != null
-                ? () async {
-                    if (context.mounted) {
-                      await showDialog(
-                        context: context,
-                        builder: (_) => Center(
-                          child: SizedBox(
-                            width: MediaQuery.of(context).size.width * 0.7,
-                            height: MediaQuery.of(context).size.height * 0.85,
-                            child: SingleChildScrollView(
-                              child: StudentInvoiceWidget(
-                                studentInvoiceData: studentInvData,
-                                total: studentInvData.amtPayable,
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }
-                  }
-                : null,
-          ),
-        );
+          );
+        if (drafts.length > 1 || launchError is String) {
+          unawaited(showInvoiceMailReports(context, jobId: jobId));
+        }
       }
-    } else {
-      if (teacherData == null) return res;
-      final parsedTeacherData = TeacherData.fromJson(teacherData.data()!);
-      final mIds = generateMonthIds();
-      for (final String monthId in mIds) {
-        final invoiceId = parsedTeacherData.invoiceIds[monthId];
-        final teacherInvoiceDocument = invoiceId == null
-            ? null
-            : teachersInvoiceCache.registry[invoiceId];
-        final teacherInvoiceData =
-            teacherInvoiceDocument?.exists == true &&
-                teacherInvoiceDocument!.data() != null
-            ? TeacherInvoiceData.fromJson(teacherInvoiceDocument.data()!)
-            : null;
-        res.add(
-          DataCell(
-            sessionsMap[teacherData.id]?.containsKey(monthId) == true
-                ? Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      width: 510,
-                      height: 100,
-                      child: Row(
-                        children: [
-                          const SizedBox(width: 10),
-                          RichText(
-                            text: TextSpan(
-                              text:
-                                  "${sessionsMap[teacherData.id]![monthId]!.values.fold(0, (a, b) => a + b)} sessions\n",
-                              style: body2.copyWith(
-                                fontSize: body2.fontSize! - 4,
-                                color: body2.color?.withValues(alpha: 0.7),
-                              ),
-                              children: [
-                                TextSpan(
-                                  text:
-                                      "\$${TeacherPayout.calculateFinalPayout(sessionsMap[teacherData.id]![monthId]!.values.fold(0, (a, b) => a + b)).toStringAsFixed(2)}",
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 20),
-                          teacherInvoiceData == null
-                              ? const SizedBox(width: 270)
-                              : AxisDropdownButton<InvoiceStatus>(
-                                  width: 270,
-                                  entries: [
-                                    for (final status in InvoiceStatus.values)
-                                      (status.label, status),
-                                  ],
-                                  seaprateInitialSelectionEntry: false,
-                                  initalLabel:
-                                      teacherInvoiceData.invoiceStatus.label,
-                                  initialSelection:
-                                      teacherInvoiceData.invoiceStatus,
-                                  onSelected: (invoiceStatus) async {
-                                    if (invoiceStatus != null) {
-                                      await teacherInvoiceDocument!.reference
-                                          .update({
-                                            'invoiceStatus': invoiceStatus.name,
-                                          });
-                                      final updatedDocument =
-                                          await teacherInvoiceDocument.reference
-                                              .get();
-                                      teachersInvoiceCache
-                                              .registry[updatedDocument.id] =
-                                          updatedDocument;
-                                      if (mounted) {
-                                        ScaffoldMessenger.of(
-                                          context,
-                                        ).showSnackBar(
-                                          SnackBar(
-                                            content: Text('Status updated!'),
-                                          ),
-                                        );
-                                      }
-                                    }
-                                  },
-                                ),
-                          const SizedBox(width: 16),
-                          const Spacer(),
-                          AxisButton.text(
-                            width: 140,
-                            height: 60,
-                            icon: Icons.send,
-                            label: 'Send',
-                            onPressed: _activeMailBatchRun == null
-                                ? () => _sendTeacherInvoice(
-                                    teacher: TeacherData.fromJson(
-                                      teacherData.data()!,
-                                    ),
-                                    monthId: monthId,
-                                  )
-                                : null,
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                : Text(''),
-            onTap: () async {
-              final invoiceId = TeacherData.fromJson(
-                teacherData!.data()!,
-              ).invoiceIds[monthId];
-              if (invoiceId == null) return;
-              final doc = await firestore
-                  .collection('global')
-                  .doc('archives')
-                  .collection('invoices')
-                  .doc(invoiceId)
-                  .get();
-              if (!doc.exists || doc.data() == null) return;
-
-              final teacherInvData =
-                  TeacherInvoiceData.fromJson(
-                    doc.data()!,
-                  ).withAgencyDetailsFromTeacher(
-                    TeacherData.fromJson(teacherData.data()!),
-                  );
-
-              if (context.mounted) {
-                await showDialog(
-                  context: context,
-                  builder: (_) => Center(
-                    child: SizedBox(
-                      width: MediaQuery.of(context).size.width * 0.7,
-                      height: MediaQuery.of(context).size.height * 0.85,
-                      child: SingleChildScrollView(
-                        child: TeacherInvoiceWidget(
-                          teacherInvoiceData: teacherInvData,
-                          total: teacherInvData.amtDue,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-                setState(() {});
-              }
-            },
-          ),
-        );
-      }
+      return jobId;
+    } catch (error, stackTrace) {
+      closeProgress();
+      debugPrint('Mail job submission failed: $error\n$stackTrace');
+      await _showMailJobProblem(
+        'Nothing was sent',
+        'The invoices could not be handed to the server: $error',
+        const <String>[],
+      );
+      return null;
+    } finally {
+      progress.dispose();
+      if (mounted) setState(() => _submittingMailJob = false);
     }
-
-    return res;
   }
 
-  void awaitMultipleFramesRendering(Function callback) {
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future.delayed(const Duration(milliseconds: 100));
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        await Future.delayed(const Duration(milliseconds: 100));
-        WidgetsBinding.instance.addPostFrameCallback((_) async {
-          await callback();
-        });
-      });
-    });
-  }
-
-  Future<bool> sendInvoiceEmail(
-    String recipientAddress,
-    Widget widget,
-    BuildContext context, {
-    required String timestampLabel,
-    ValueChanged<String>? onProgress,
-    String invoiceId = 'Manual invoice',
-    String recipientName = 'Manual recipient',
+  Future<void> _showMailJobProblem(
+    String title,
+    String message,
+    List<String> lines, {
+    String? activeJobId,
   }) async {
-    if (_activeMailBatchRun != null) {
-      return false;
-    }
-    final job = _InvoiceMailJob(
-      id: '$invoiceId-${DateTime.now().microsecondsSinceEpoch}',
-      invoiceId: invoiceId,
-      recipientName: recipientName,
-      recipientEmail: recipientAddress,
-      load: () async => _InvoiceMailPayload(
-        invoiceWidget: widget,
-        recipientName: recipientName,
-        recipientEmail: recipientAddress,
-        timestampLabel: timestampLabel,
-        includeFeeStructure: widget is StudentInvoiceWidget,
-        markPendingPayment: () async {},
-        onProgress: onProgress,
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: AxisColors.blackPurple30,
+        title: Text(title, style: heading2),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 420),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(message, style: body2),
+                if (lines.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  SelectableText(lines.join('\n'), style: caption),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          if (activeJobId != null)
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                unawaited(showInvoiceMailReports(context, jobId: activeJobId));
+              },
+              child: const Text('Open its report'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
       ),
     );
-    final result = await _startInvoiceMailBatch(<_InvoiceMailJob>[job]);
-    return result.executions.single.delivered;
+  }
+
+  /// Opens the invoice as the server would email it.
+  Future<void> _viewInvoicePdf(String invoiceId, {String? teacherId}) async {
+    try {
+      final invoice = (await _invoiceReference(invoiceId).get()).data();
+      if (invoice == null) throw StateError('The invoice no longer exists.');
+      final teacher = teacherId == null
+          ? null
+          : (await firestore.collection('users').doc(teacherId).get()).data();
+      openPdfInNewTab(
+        await renderStoredInvoicePdf(invoice: invoice, teacher: teacher),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('The PDF could not be drawn: $error')),
+      );
+    }
   }
 
   void _sendAllInvoices() {
@@ -1851,555 +2409,346 @@ class InvoicingPageState extends State<InvoicingPage> {
   }
 
   Future<void> _sendAllInvoicesAsync() async {
-    final jobs = currentTabIndex == 0
-        ? _studentInvoiceJobsForCurrentTerm()
-        : _teacherInvoiceJobsForSelectedMonth();
-    await _startInvoiceMailBatch(jobs);
-  }
-
-  List<_InvoiceMailJob> _studentInvoiceJobsForCurrentTerm() {
-    final currentTermIndex = globalState?.currentTermNum;
-    if (currentTermIndex == null ||
-        studentAttendanceStore.invoicesData.length <= currentTermIndex) {
-      return const <_InvoiceMailJob>[];
-    }
-    return <_InvoiceMailJob>[
-      for (final entry
-          in studentAttendanceStore.invoicesData[currentTermIndex].entries)
-        _studentInvoiceJob(
-          studentId: entry.key,
-          invoice: entry.value,
-          termIndex: currentTermIndex,
-        ),
-    ];
-  }
-
-  _InvoiceMailJob _studentInvoiceJob({
-    required String studentId,
-    required StudentInvoiceData invoice,
-    required int termIndex,
-  }) {
-    final cachedDocument = studentCache.registry[studentId];
-    final cachedStudent = cachedDocument?.data() == null
-        ? null
-        : StudentData.fromJson(cachedDocument!.data()!);
-    return _InvoiceMailJob(
-      id: '${invoice.invoiceId}-$studentId',
-      invoiceId: invoice.invoiceId,
-      recipientName: cachedStudent?.name ?? invoice.studentName,
-      recipientEmail: cachedStudent?.email ?? 'Unknown',
-      load: () async {
-        final studentDocument = await studentCache.get(studentId);
-        final student = StudentData.fromJson(studentDocument.data()!);
-        final invoiceReference = firestore
-            .collection('global')
-            .doc('archives')
-            .collection('invoices')
-            .doc(invoice.invoiceId);
-        return _InvoiceMailPayload(
-          invoiceWidget: StudentInvoiceWidget(
-            showFonts: false,
-            studentInvoiceData: invoice,
-            total: invoice.amtPayable,
-          ),
-          recipientName: student.name,
-          recipientEmail: student.email,
-          timestampLabel: invoice.terms,
-          includeFeeStructure: true,
-          markPendingPayment: () async {
-            await markInvoicePendingPayment(invoiceReference);
-            final updatedDocument = await invoiceReference.get();
-            studentInvoicesCache.registry[invoice.invoiceId] = updatedDocument;
-            studentAttendanceStore.invoicesData[termIndex][studentId] =
-                StudentInvoiceData.fromJson(updatedDocument.data()!);
-          },
-        );
-      },
-    );
-  }
-
-  List<_InvoiceMailJob> _teacherInvoiceJobsForSelectedMonth() {
-    final monthId = selectedTeacherMonthIdForYear();
-    return <_InvoiceMailJob>[
-      for (final document in teachersCache.registry.values)
-        if (TeacherData.fromJson(document.data()!) case final teacher)
-          if (teacher.invoiceIds[monthId] case final invoiceId?)
-            _teacherInvoiceJob(
-              teacher: teacher,
-              invoiceId: invoiceId,
-              monthId: monthId,
+    if (_submittingMailJob) return;
+    final plan = currentTabIndex == 0
+        ? _studentSendAllPlan(DateTime.now())
+        : _teacherSendAllPlan(DateTime.now());
+    if (plan.items.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                [
+                  'There are no unsent invoices to send.',
+                  ...plan.notes,
+                ].join(' '),
+              ),
             ),
-    ];
-  }
-
-  _InvoiceMailJob _teacherInvoiceJob({
-    required TeacherData teacher,
-    required String invoiceId,
-    required String monthId,
-  }) => _InvoiceMailJob(
-    id: '$invoiceId-${teacher.email}',
-    invoiceId: invoiceId,
-    recipientName: teacher.name,
-    recipientEmail: teacher.email,
-    load: () async {
-      final invoiceReference = firestore
-          .collection('global')
-          .doc('archives')
-          .collection('invoices')
-          .doc(invoiceId);
-      final document = await invoiceReference.get();
-      if (!document.exists || document.data() == null) {
-        throw StateError('Invoice $invoiceId could not be loaded.');
+          );
       }
-      final invoice = TeacherInvoiceData.fromJson(
-        document.data()!,
-      ).withAgencyDetailsFromTeacher(teacher);
-      return _InvoiceMailPayload(
-        invoiceWidget: TeacherInvoiceWidget(
-          showFonts: false,
-          teacherInvoiceData: invoice,
-          total: invoice.amtDue,
-        ),
-        recipientName: teacher.name,
-        recipientEmail: teacher.email,
-        timestampLabel: formatTeacherInvoiceEmailTimestamp(monthId),
-        includeFeeStructure: false,
-        markPendingPayment: () async {
-          await markInvoicePendingPayment(invoiceReference);
-          teachersInvoiceCache.registry[invoiceId] = await invoiceReference
-              .get();
-        },
-      );
-    },
-  );
-
-  void _sendStudentInvoice({
-    required String studentId,
-    required StudentInvoiceData invoice,
-    required int termIndex,
-  }) {
-    final job = _studentInvoiceJob(
-      studentId: studentId,
-      invoice: invoice,
-      termIndex: termIndex,
+      return;
+    }
+    final decision = await _confirmInvoiceSend(
+      title: plan.title,
+      items: plan.items,
+      notes: plan.notes,
+      warnings: plan.warnings,
     );
-    unawaited(_startInvoiceMailBatch(<_InvoiceMailJob>[job]));
+    if (decision == null) return;
+    await _submitInvoiceMailJob(
+      kind: currentTabIndex == 0
+          ? InvoiceMailJobKind.student
+          : InvoiceMailJobKind.teacher,
+      period: plan.period,
+      targets: <InvoiceMailTarget>[
+        for (final (index, item) in plan.items.indexed)
+          if (item.sendable) plan.targets[index],
+      ],
+      notes: plan.notes,
+    );
   }
 
-  void _sendTeacherInvoice({
-    required TeacherData teacher,
-    required String monthId,
-  }) {
-    final invoiceId = teacher.invoiceIds[monthId];
-    if (invoiceId == null) return;
-    unawaited(
-      _startInvoiceMailBatch(<_InvoiceMailJob>[
-        _teacherInvoiceJob(
-          teacher: teacher,
+  /// Shows what is about to be sent. Returns null when cancelled.
+  Future<InvoiceSendDecision?> _confirmInvoiceSend({
+    required String title,
+    required List<InvoiceSendItem> items,
+    List<String> notes = const <String>[],
+    List<String> warnings = const <String>[],
+    bool allowMessage = false,
+  }) async {
+    if (!mounted) return null;
+    return showDialog<InvoiceSendDecision>(
+      context: context,
+      builder: (_) => InvoiceSendConfirmationDialog(
+        title: title,
+        items: items,
+        notes: notes,
+        warnings: warnings,
+        allowMessage: allowMessage,
+      ),
+    );
+  }
+
+  void _sendSelectedInvoices() {
+    unawaited(_sendSelectedInvoicesAsync());
+  }
+
+  /// Sends the selected students' unsent invoices together as one mail job.
+  Future<void> _sendSelectedInvoicesAsync() async {
+    if (_submittingMailJob) return;
+    final selectedIds = Set<String>.of(_selectedStudentIds.value);
+    if (selectedIds.isEmpty) return;
+    final projection = _studentProjectionCache ??= _buildStudentProjection();
+    final plan = studentSelectionSendPlan(
+      rows: projection.rows,
+      selectedIds: selectedIds,
+    );
+    final rangeLabel = _dateRangeLabel(_effectiveStudentDateRange);
+    if (plan.items.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                selectedIds.length == 1
+                    ? 'The selected student has no unsent invoices in '
+                          '$rangeLabel.'
+                    : 'None of the ${selectedIds.length} selected students has '
+                          'unsent invoices in $rangeLabel.',
+              ),
+            ),
+          );
+      }
+      return;
+    }
+    final skippedTotal = plan.skipped.values.fold<int>(0, (a, b) => a + b);
+    final notes = <String>[
+      'Every invoice shown for the selected students between $rangeLabel '
+          'that has never been sent, is Pending Billing and bills more than '
+          '\$0 is included, whatever month it is dated.',
+      if (skippedTotal > 0)
+        '$skippedTotal ${skippedTotal == 1 ? 'invoice was' : 'invoices were'} '
+            'left out: ${[for (final MapEntry(key: reason, value: count) in plan.skipped.entries) '${reason.label} ($count)'].join(', ')}. '
+            'Resend those one at a time.',
+      if (plan.studentsWithNothing.isNotEmpty)
+        'Nothing to send for: ${plan.studentsWithNothing.join(', ')}.',
+    ];
+    final decision = await _confirmInvoiceSend(
+      title: plan.studentCount == 1
+          ? 'Send ${plan.items.length == 1 ? 'invoice' : '${plan.items.length} invoices'} to ${plan.items.first.recipientName}'
+          : 'Send ${plan.items.length} invoices to ${plan.studentCount} students',
+      items: plan.items,
+      notes: notes,
+    );
+    if (decision == null) return;
+    final jobId = await _submitInvoiceMailJob(
+      kind: InvoiceMailJobKind.student,
+      period: plan.studentCount == 1
+          ? 'Selected invoices for ${plan.items.first.recipientName}'
+          : 'Selected invoices for ${plan.studentCount} students',
+      targets: <InvoiceMailTarget>[
+        for (final (index, item) in plan.items.indexed)
+          if (item.sendable) plan.targets[index],
+      ],
+      notes: notes,
+    );
+    if (jobId != null) _selectedStudentIds.value = <String>{};
+    _invalidateStudentProjection();
+    if (mounted) setState(() {});
+  }
+
+  /// Student Send All: every unsent invoice dated this month, among the
+  /// students the table currently shows.
+  _InvoiceSendPlan _studentSendAllPlan(DateTime now) {
+    final projection = _studentProjectionCache ??= _buildStudentProjection();
+    final items = <InvoiceSendItem>[];
+    final targets = <InvoiceMailTarget>[];
+    final seen = <String>{};
+    var olderUnsent = 0;
+    for (final row in projection.rows.where(_studentDashboardRowIsVisible)) {
+      final student = StudentData.fromJson(row.document.data()!);
+      for (final entry in row.invoices) {
+        final invoice = entry.invoice;
+        if (!seen.add(invoice.invoiceId)) continue;
+        final eligibility = invoiceBatchEligibility(
+          status: invoice.invoiceStatus,
+          issued: _studentInvoiceIsIssued(invoice),
+          amount: invoice.amtPayable,
+          inPeriod: isSameCalendarMonth(entry.date, now),
+        );
+        if (eligibility == InvoiceBatchEligibility.outsidePeriod) {
+          olderUnsent++;
+        }
+        if (eligibility != InvoiceBatchEligibility.eligible) continue;
+        items.add(
+          InvoiceSendItem(
+            invoiceId: invoice.invoiceId,
+            recipientName: row.name,
+            recipientEmail: student.email,
+            amount: invoice.amtPayable,
+            problem: isValidInvoiceEmail(student.email)
+                ? null
+                : 'the student has no valid email address',
+          ),
+        );
+        targets.add(
+          InvoiceMailTarget(invoiceId: invoice.invoiceId, recipientId: row.id),
+        );
+      }
+    }
+    final filtered =
+        _searchQuery.trim().isNotEmpty ||
+        _invoiceFilters.isNotEmpty ||
+        _studentDateRange != null ||
+        !_includeManualInvoices;
+    return _InvoiceSendPlan(
+      title: 'Send ${DateFormat('MMMM y').format(now)} invoices',
+      period: DateFormat('MMMM y').format(now),
+      items: items,
+      targets: targets,
+      notes: <String>[
+        'Only invoices that have never been sent, are Pending Billing and are '
+            'dated ${DateFormat('MMMM y').format(now)} are included.',
+        if (olderUnsent > 0)
+          '$olderUnsent unsent ${olderUnsent == 1 ? 'invoice is' : 'invoices are'} '
+              'dated before this month and ${olderUnsent == 1 ? 'is' : 'are'} not '
+              'included. Tick those students and use Send Selected to send '
+              '${olderUnsent == 1 ? 'it' : 'them'}.',
+        if (filtered)
+          'Only students matching the current search, filters, date range and '
+              'manual-invoice setting are included.',
+      ],
+    );
+  }
+
+  /// Teacher Send All: every unsent invoice for the selected month, among the
+  /// teachers the table currently shows.
+  _InvoiceSendPlan _teacherSendAllPlan(DateTime now) {
+    final monthId = selectedTeacherMonthIdForYear();
+    final monthLabel = formatMonthIdLabel(monthId);
+    final items = <InvoiceSendItem>[];
+    final targets = <InvoiceMailTarget>[];
+    for (final row in _visibleTeacherRows()) {
+      final teacher = TeacherData.fromJson(row.document.data()!);
+      final invoiceId = teacher.invoiceIds[monthId];
+      if (invoiceId == null) continue;
+      final data = teachersInvoiceCache.registry[invoiceId]?.data();
+      if (data == null) continue;
+      final invoice = TeacherInvoiceData.fromJson(data);
+      final eligibility = invoiceBatchEligibility(
+        status: invoice.invoiceStatus,
+        issued: invoiceIsIssued(data),
+        amount: invoice.amtDue,
+        inPeriod: true,
+      );
+      if (eligibility != InvoiceBatchEligibility.eligible) continue;
+      items.add(
+        InvoiceSendItem(
           invoiceId: invoiceId,
+          recipientName: teacher.name,
+          recipientEmail: teacher.email,
+          amount: invoice.amtDue,
+          problem: isValidInvoiceEmail(teacher.email)
+              ? null
+              : 'the teacher has no valid email address',
+        ),
+      );
+      targets.add(
+        InvoiceMailTarget(
+          invoiceId: invoiceId,
+          recipientId: row.id,
           monthId: monthId,
         ),
-      ]),
+      );
+    }
+    final monthEnded = !isSameCalendarMonth(
+      DateTime(
+        int.parse(monthId.split('-')[1]),
+        int.parse(monthId.split('-')[0]),
+      ),
+      now,
+    );
+    return _InvoiceSendPlan(
+      title: 'Send $monthLabel teacher invoices',
+      period: monthLabel,
+      items: items,
+      targets: targets,
+      warnings: <String>[
+        if (!monthEnded)
+          '$monthLabel is not over yet. Student invoices sent later this month '
+              'will add sessions these teacher invoices do not include.',
+      ],
+      notes: <String>[
+        'Only $monthLabel invoices that have never been sent, are Pending '
+            'Billing and pay more than \$0 are included.',
+      ],
     );
   }
 
-  Future<InvoiceMailBatchSnapshot> _startInvoiceMailBatch(
-    List<_InvoiceMailJob> jobs,
-  ) async {
-    final running = _activeMailBatchRun;
-    if (running != null) {
-      return running;
-    }
-    if (jobs.isEmpty) {
-      if (mounted) {
-        final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-        messenger.showSnackBar(
-          const SnackBar(content: Text('There are no invoices to send.')),
-        );
-      }
-      return const InvoiceMailBatchSnapshot(<InvoiceMailExecutionState>[]);
-    }
+  bool _studentInvoiceIsIssued(StudentInvoiceData invoice) =>
+      invoice.lifecycle.issuedAt != null || invoice.lifecycle.issueCount > 0;
 
-    final controller = InvoiceMailBatchController(<InvoiceMailExecutionState>[
-      for (final job in jobs)
-        InvoiceMailExecutionState(
-          id: job.id,
-          invoiceId: job.invoiceId,
-          recipientName: job.recipientName,
-          recipientEmail: job.recipientEmail,
+  DocumentReference<JSON> _invoiceReference(String invoiceId) => firestore
+      .collection('global')
+      .doc('archives')
+      .collection('invoices')
+      .doc(invoiceId);
+
+  String _sendHistoryWarning({
+    required DateTime? issuedAt,
+    required int issueCount,
+    required InvoiceStatus status,
+  }) {
+    final when = issuedAt == null
+        ? ''
+        : ' on ${DateFormat('d MMM yyyy, HH:mm').format(issuedAt)}';
+    final times = issueCount > 1 ? ' ($issueCount times so far)' : '';
+    return 'This invoice was already sent$when$times and is '
+        '${status.label}. Sending it will email it again.';
+  }
+
+  Future<void> _sendTeacherInvoice({
+    required String teacherId,
+    required TeacherData teacher,
+    required String monthId,
+  }) async {
+    final invoiceId = teacher.invoiceIds[monthId];
+    if (invoiceId == null || _submittingMailJob) return;
+    final document = await _invoiceReference(invoiceId).get();
+    final data = document.data();
+    if (data == null) return;
+    teachersInvoiceCache.registry[invoiceId] = document;
+    final invoice = TeacherInvoiceData.fromJson(data);
+    final issued = invoiceIsIssued(data);
+    final decision = await _confirmInvoiceSend(
+      allowMessage: true,
+      title: 'Send ${formatMonthIdLabel(monthId)} invoice to ${teacher.name}',
+      items: <InvoiceSendItem>[
+        InvoiceSendItem(
+          invoiceId: invoiceId,
+          recipientName: teacher.name,
+          recipientEmail: teacher.email,
+          amount: invoice.amtDue,
+          problem: invoice.invoiceStatus.isArchived
+              ? 'the invoice is archived'
+              : invoice.amtDue <= 0
+              ? 'the invoice pays nothing'
+              : isValidInvoiceEmail(teacher.email)
+              ? null
+              : 'the teacher has no valid email address',
         ),
-    ]);
-    _showInvoiceMailProgressSnackBar(controller);
-    final run = () async {
-      await runBoundedInvoiceMailTasks<_InvoiceMailJob>(
-        jobs,
-        maximumConcurrent: 2,
-        action: (job) => _runInvoiceMailJob(job, controller),
-      );
-      if (mounted) setState(() {});
-      return controller.value;
-    }();
-    _activeMailBatchRun = run;
-    if (mounted) setState(() {});
-    try {
-      return await run;
-    } finally {
-      if (identical(_activeMailBatchRun, run)) {
-        _activeMailBatchRun = null;
-        if (mounted) setState(() {});
-      }
-    }
-  }
-
-  Future<void> _runInvoiceMailJob(
-    _InvoiceMailJob job,
-    InvoiceMailBatchController controller,
-  ) async {
-    String? clientCaseId;
-    var currentStage = InvoiceMailStage.loading;
-    var recipientName = job.recipientName;
-    var recipientEmail = job.recipientEmail;
-    try {
-      await runArmTrackedAction<void>(
-        feature: 'invoicing',
-        operation: 'send_invoice_email',
-        severity: ArmSeverity.moderate,
-        category: 'external_integration',
-        captureScreenshot: false,
-        tags: <String, dynamic>{
-          'invoiceId': job.invoiceId,
-          'recipient': job.recipientEmail,
-        },
-        recoverySnapshotBuilder: () => <String, dynamic>{
-          'invoiceId': job.invoiceId,
-          'recipient': recipientEmail,
-          'stage': currentStage.name,
-        },
-        onReported: (result) => clientCaseId = result.caseId,
-        action: () async {
-          controller.updateStage(job.id, currentStage);
-          final payload = await job.load();
-          recipientName = payload.recipientName;
-          recipientEmail = payload.recipientEmail;
-          controller.updateRecipient(
-            job.id,
-            name: recipientName,
-            email: recipientEmail,
-          );
-          payload.onProgress?.call('started');
-          await Future<void>.delayed(Duration.zero);
-          currentStage = InvoiceMailStage.preparing;
-          controller.updateStage(job.id, currentStage);
-          final pdfBytes = await _createInvoicePdf(
-            payload.invoiceWidget,
-            onProgress: payload.onProgress,
-          );
-          await Future<void>.delayed(Duration.zero);
-          currentStage = InvoiceMailStage.transferring;
-          controller.updateStage(job.id, currentStage);
-          final outcome = await _uploadInvoicePdf(
-            job: job,
-            payload: payload,
-            bytes: pdfBytes,
-          );
-          for (final serverIssue in outcome.serverIssues) {
-            final issue = InvoiceMailIssue(
-              invoiceId: job.invoiceId,
-              recipientName: recipientName,
-              recipientEmail: recipientEmail,
-              side: InvoiceMailIssueSide.server,
-              stage: serverIssue.stage,
-              message: serverIssue.message,
-              occurredAt: DateTime.now(),
-              armCaseId: serverIssue.armCaseId,
-            );
-            controller.addIssue(job.id, issue);
-            await _recordInvoiceMailIssue(issue);
-          }
-          if (!outcome.delivered) {
-            throw const _InvoiceMailFailure(
-              side: InvoiceMailIssueSide.server,
-              stage: 'smtp_delivery',
-              message: 'The server did not confirm SMTP delivery.',
-            );
-          }
-          currentStage = InvoiceMailStage.updatingPaymentStatus;
-          controller.updateStage(job.id, currentStage);
-          try {
-            await payload.markPendingPayment();
-          } catch (error, stackTrace) {
-            String? statusCaseId;
-            try {
-              await runArmTrackedAction<void>(
-                feature: 'invoicing',
-                operation: 'mark_invoice_pending_payment',
-                severity: ArmSeverity.moderate,
-                category: 'data_write',
-                captureScreenshot: false,
-                onReported: (result) => statusCaseId = result.caseId,
-                action: () => Error.throwWithStackTrace(error, stackTrace),
-              );
-            } catch (_) {}
-            final issue = InvoiceMailIssue(
-              invoiceId: job.invoiceId,
-              recipientName: recipientName,
-              recipientEmail: recipientEmail,
-              side: InvoiceMailIssueSide.client,
-              stage: 'payment_status_update',
-              message:
-                  'Email was sent, but payment status could not be changed to Pending Payment: $error',
-              occurredAt: DateTime.now(),
-              armCaseId: statusCaseId,
-            );
-            controller.addIssue(job.id, issue);
-            await _recordInvoiceMailIssue(issue);
-          }
-          controller.complete(job.id, delivered: true);
-        },
-      );
-    } catch (error, stackTrace) {
-      debugPrint('Invoice mail ${job.invoiceId} failed: $error\n$stackTrace');
-      final failure = error is _InvoiceMailFailure ? error : null;
-      final issue = InvoiceMailIssue(
-        invoiceId: job.invoiceId,
-        recipientName: recipientName,
-        recipientEmail: recipientEmail,
-        side: failure?.side ?? InvoiceMailIssueSide.client,
-        stage: failure?.stage ?? currentStage.name,
-        message: failure?.message ?? _readableClientMailError(error),
-        occurredAt: DateTime.now(),
-        armCaseId: failure?.armCaseId ?? clientCaseId,
-      );
-      controller.addIssue(job.id, issue);
-      await _recordInvoiceMailIssue(issue);
-      controller.complete(job.id, delivered: false);
-    }
-  }
-
-  Future<Uint8List> _createInvoicePdf(
-    Widget widget, {
-    ValueChanged<String>? onProgress,
-  }) async {
-    await precacheImage(
-      const AssetImage('assets/images/axis_logo.png'),
-      context,
-    );
-    onProgress?.call('asset_precached');
-    late final List<InvoiceEntry> allEntries;
-    late final Widget firstPageWidget;
-    late final Widget Function({
-      required List<InvoiceEntry> entries,
-      required bool isFirstPage,
-      required bool isLastPage,
-      required int startIndex,
-    })
-    pagedWidgetBuilder;
-
-    if (widget is StudentInvoiceWidget) {
-      allEntries = widget.overrideEntries ?? widget.studentInvoiceData.entries;
-      firstPageWidget = widget;
-      pagedWidgetBuilder =
-          ({
-            required List<InvoiceEntry> entries,
-            required bool isFirstPage,
-            required bool isLastPage,
-            required int startIndex,
-          }) => StudentInvoiceWidget(
-            studentInvoiceData: widget.studentInvoiceData,
-            overrideEntries: entries,
-            showFonts: widget.showFonts,
-            showTopHeader: isFirstPage,
-            showBottomFooter: isLastPage,
-            startIndex: startIndex,
-            total: widget.total,
-            maskEditableFields: widget.maskEditableFields,
-          );
-    } else if (widget is TeacherInvoiceWidget) {
-      allEntries = widget.overrideEntries ?? widget.teacherInvoiceData.entries;
-      firstPageWidget = widget;
-      pagedWidgetBuilder =
-          ({
-            required List<InvoiceEntry> entries,
-            required bool isFirstPage,
-            required bool isLastPage,
-            required int startIndex,
-          }) => TeacherInvoiceWidget(
-            teacherInvoiceData: widget.teacherInvoiceData,
-            overrideEntries: entries,
-            showFonts: widget.showFonts,
-            showTopHeader: isFirstPage,
-            showBottomFooter: isLastPage,
-            startIndex: startIndex,
-            total: widget.total,
-            maskEditableFields: widget.maskEditableFields,
-          );
-    } else {
-      throw ArgumentError(
-        'Unsupported invoice widget type: ${widget.runtimeType}',
-      );
-    }
-
-    final pages = <IWBlankPage>[];
-    if (allEntries.length <= 2) {
-      pages.add(IWBlankPage(child: firstPageWidget));
-    } else {
-      var entryIndex = 0;
-      while (entryIndex < allEntries.length) {
-        final isFirstPage = entryIndex == 0;
-        final chunkSize = isFirstPage ? 2 : 12;
-        final end = min(entryIndex + chunkSize, allEntries.length);
-        pages.add(
-          IWBlankPage(
-            child: pagedWidgetBuilder(
-              entries: allEntries.sublist(entryIndex, end),
-              isFirstPage: isFirstPage,
-              isLastPage: end == allEntries.length,
-              startIndex: entryIndex,
-            ),
+      ],
+      warnings: <String>[
+        if (issued)
+          _sendHistoryWarning(
+            issuedAt: invoice.lifecycle.issuedAt,
+            issueCount: invoice.lifecycle.issueCount,
+            status: invoice.invoiceStatus,
           ),
-        );
-        entryIndex = end;
-      }
-    }
-    onProgress?.call('pages_prepared');
-    if (!mounted) {
-      throw StateError('The invoicing page was closed during PDF preparation.');
-    }
-    final bytes = await m.PDFMaker().createMultiPagePDF(
-      pages,
-      setup: m.PageSetup(
-        context: context,
-        quality: 2,
-        scale: 1.5,
-        pageFormat: m.PageFormat.a4,
-        margins: 10,
-      ),
+      ],
     );
-    onProgress?.call('pdf_generated');
-    return bytes;
-  }
-
-  Future<_InvoiceDeliveryOutcome> _uploadInvoicePdf({
-    required _InvoiceMailJob job,
-    required _InvoiceMailPayload payload,
-    required Uint8List bytes,
-  }) async {
-    final file = web.File(<JSAny>[bytes.toJS].toJS, 'invoice.pdf');
-    final encodedMetadata = base64UrlEncode(
-      utf8.encode(
-        jsonEncode(<String, Object?>{
-          'invoiceId': job.invoiceId,
-          'recipientName': payload.recipientName,
-          'recipient': payload.recipientEmail,
-          'timestamp': payload.timestampLabel,
-          'includeFeeStructure': payload.includeFeeStructure,
-        }),
-      ),
+    if (decision == null) return;
+    await _submitInvoiceMailJob(
+      kind: InvoiceMailJobKind.teacher,
+      period: '${formatMonthIdLabel(monthId)} · ${teacher.name}',
+      targets: <InvoiceMailTarget>[
+        InvoiceMailTarget(
+          invoiceId: invoiceId,
+          recipientId: teacherId,
+          monthId: monthId,
+        ),
+      ],
+      note: decision.message,
+      resend: issued,
     );
-    final idToken = await auth.currentUser?.getIdToken();
-    if (idToken == null || idToken.isEmpty) {
-      throw const _InvoiceMailFailure(
-        side: InvoiceMailIssueSide.client,
-        stage: 'authentication',
-        message: 'Please sign in again before sending invoices.',
-      );
-    }
-    payload.onProgress?.call('pdf_upload_started');
-    final response = await makeRequest(
-      url:
-          'https://axis-server-850501828016.asia-southeast1.run.app/api/invoices/send',
-      body: file,
-      headers: <String, String>{
-        'Content-Type': 'application/pdf',
-        'X-Invoice-Metadata': encodedMetadata,
-        'Authorization': 'Bearer $idToken',
-      },
-    );
-    final body = response.body;
-    if (!response.ok || body == null) {
-      final error = body?['error'];
-      final errorMessage = error is Map
-          ? error['message']?.toString()
-          : error?.toString();
-      throw _InvoiceMailFailure(
-        side: InvoiceMailIssueSide.server,
-        stage: (body?['failedStage'] as String?) ?? 'server_processing',
-        message: errorMessage?.trim().isNotEmpty == true
-            ? errorMessage!.trim()
-            : 'Server rejected invoice delivery (HTTP ${response.statusCode}).',
-        armCaseId: response.armCaseId,
-      );
-    }
-    payload.onProgress?.call('server_completed');
-    final issues = <({String stage, String message, String? armCaseId})>[];
-    if (body['issues'] case final List<Object?> rawIssues) {
-      for (final rawIssue in rawIssues) {
-        if (rawIssue is Map) {
-          issues.add((
-            stage: rawIssue['stage']?.toString() ?? 'server_processing',
-            message:
-                rawIssue['message']?.toString() ??
-                'The server reported an unspecified mail issue.',
-            armCaseId: rawIssue['armCaseId']?.toString() ?? response.armCaseId,
-          ));
-        }
-      }
-    }
-    return _InvoiceDeliveryOutcome(
-      delivered: body['delivered'] == true,
-      serverIssues: issues,
-    );
-  }
-
-  String _readableClientMailError(Object error) {
-    final message = error.toString().trim();
-    return message.isEmpty
-        ? 'The client encountered an unknown invoice mailing error.'
-        : message.replaceFirst(RegExp(r'^(Exception|StateError):\s*'), '');
+    if (mounted) setState(() {});
   }
 
   InvoiceMailIssueRepository get _invoiceMailIssueRepository =>
       InvoiceMailIssueRepository(firestore);
-
-  Future<void> _recordInvoiceMailIssue(InvoiceMailIssue issue) async {
-    try {
-      await _invoiceMailIssueRepository.record(issue);
-    } catch (error, stackTrace) {
-      debugPrint('Could not persist invoice mail issue: $error\n$stackTrace');
-      try {
-        await armClient.captureException(
-          error: error,
-          stackTrace: stackTrace,
-          feature: 'invoicing',
-          operation: 'persist_invoice_mail_issue',
-          severity: ArmSeverity.serious,
-          category: 'data_write',
-          tags: <String, dynamic>{'invoiceId': issue.invoiceId},
-          handled: true,
-        );
-      } catch (_) {}
-    }
-  }
-
-  void _showInvoiceMailProgressSnackBar(
-    InvoiceMailBatchController controller,
-  ) {
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        duration: const Duration(days: 365),
-        showCloseIcon: true,
-        content: InvoiceMailProgressContent(
-          controller: controller,
-          onInfo: () => _showInvoiceMailIssuesDialog(
-            controller.value.issues,
-            includeResolve: false,
-          ),
-        ),
-      ),
-    );
-  }
 
   Future<void> _showHistoricalMailIssuesDialog() async {
     try {
@@ -2459,147 +2808,269 @@ class InvoicingPageState extends State<InvoicingPage> {
     );
   }
 
-  Future<int> fetchUpdatedTeacherInvoices({bool forceAll = false}) async {
-    bool invoicePayloadMatches(
-      TeacherInvoiceData a,
-      TeacherInvoiceData b,
-    ) {
-      if (a.amtDue != b.amtDue) return false;
-      if (a.entries.length != b.entries.length) return false;
-      for (int i = 0; i < a.entries.length; i++) {
-        final x = a.entries[i], y = b.entries[i];
-        if (x.desc != y.desc ||
-            x.qty != y.qty ||
-            x.rate != y.rate ||
-            x.amt != y.amt) {
-          return false;
-        }
+  /// Recalculates teacher pay from sent student invoices and brings the
+  /// teacher invoices in line with it.
+  ///
+  /// Unsent invoices are created, updated or, when nothing is owed any more,
+  /// deleted. Sent invoices are never rewritten; a difference is recorded in
+  /// [_teacherInvoiceMismatches] and shown on the invoice instead.
+  Future<int> fetchUpdatedTeacherInvoices() async {
+    await classesCache.initAll(
+      collection: firestore.collection('classes'),
+      force: true,
+    );
+    await teachersCache.initAll(
+      query: firestore
+          .collection('users')
+          .where('role', whereIn: const ['teacher', 'admin']),
+      force: true,
+    );
+    final invoices = firestore
+        .collection('global')
+        .doc('archives')
+        .collection('invoices');
+    final studentInvoiceSnapshot = await invoices
+        .where('invoiceType', isEqualTo: 'student')
+        .get();
+    final termAllocationSnapshot = await firestore
+        .collection('global')
+        .doc('state')
+        .collection('allocations')
+        .get();
+    final assignmentSnapshot = await firestore
+        .collection('classTeacherAssignments')
+        .get();
+
+    final classes = <String, TeacherPayClass>{};
+    final classNames = <String, String>{};
+    final enrolled = <String, Set<String>>{};
+    final enrolledByTerm = <String, Map<String, Set<String>>>{};
+    void enrol(String studentId, String classId, [String? termName]) {
+      enrolled.putIfAbsent(studentId, () => <String>{}).add(classId);
+      if (termName != null) {
+        enrolledByTerm
+            .putIfAbsent(termName, () => <String, Set<String>>{})
+            .putIfAbsent(studentId, () => <String>{})
+            .add(classId);
       }
-      return a.agencyName == b.agencyName &&
-          a.agencyContact == b.agencyContact &&
-          a.agencyEmail == b.agencyEmail &&
-          a.agencyAddress == b.agencyAddress &&
-          a.dueDateFormatted == b.dueDateFormatted;
     }
 
-    int numUpdated = 0;
-    final Map<String, Map<String, Map<String, int>>> newSessions = {};
-    final mIds = generateMonthIds();
-    for (final teacherEntry in teachersCache.registry.entries) {
-      final teacherData = TeacherData.fromJson(
-        teacherEntry.value.data()!,
+    for (final entry in classesCache.registry.entries) {
+      final classData = ClassData.fromJson(entry.value.data()!);
+      classes[entry.key] = TeacherPayClass(
+        name: classData.name,
+        studentIds: classData.studentIds.toSet(),
       );
-      newSessions[teacherEntry.key] = {for (final m in mIds) m: {}};
-
-      for (int i = 0; i < teacherData.classIds.length; i++) {
-        final String clId = teacherData.classIds[i];
-        final classData = ClassData.fromJson(
-          (await classesCache.get(clId)).data()!,
-        );
-
-        for (final attEntry in classData.attendance.entries) {
-          if (attEntry.value.isEmpty) continue;
-          final String monthId = attendanceMonthId(attEntry.key);
-          if (!newSessions[teacherEntry.key]![monthId]!.containsKey(clId)) {
-            newSessions[teacherEntry.key]![monthId]![clId] = 0;
+      classNames[entry.key] = classData.name;
+      for (final studentId in classData.studentIds) {
+        enrol(studentId, entry.key);
+      }
+    }
+    for (final document in termAllocationSnapshot.docs) {
+      final allocation = TermAllocation.fromJson(document.data());
+      for (final classEntry in allocation.sessions.entries) {
+        for (final studentEntry in classEntry.value.entries) {
+          if (studentEntry.value > 0) {
+            enrol(studentEntry.key, classEntry.key, document.id);
           }
-          newSessions[teacherEntry.key]![monthId]![clId] =
-              newSessions[teacherEntry.key]![monthId]![clId]! +
-              attEntry.value.values.where((a) => a.isPresent).length;
         }
       }
-      for (final monthEntry in newSessions[teacherEntry.key]!.entries) {
-        final int totNumSess = monthEntry.value.values.fold(
-          0,
-          (a, b) => a + b,
-        );
-        final double rate = TeacherPayout.calculateRate(totNumSess);
-        final double payout = rate * totNumSess;
+    }
+    final assignmentsByClass = <String, List<ClassTeacherAssignment>>{};
+    for (final document in assignmentSnapshot.docs) {
+      final assignment = ClassTeacherAssignment.fromJson(document.data());
+      assignmentsByClass
+          .putIfAbsent(assignment.classId, () => <ClassTeacherAssignment>[])
+          .add(assignment);
+    }
+    final fallbackTeacherByClass = <String, String>{};
+    for (final entry in teachersCache.registry.entries) {
+      for (final classId in TeacherData.fromJson(
+        entry.value.data()!,
+      ).classIds) {
+        fallbackTeacherByClass.putIfAbsent(classId, () => entry.key);
+      }
+    }
+
+    final pay = calculateTeacherPay(
+      studentInvoices: {
+        for (final document in studentInvoiceSnapshot.docs)
+          document.id: document.data(),
+      },
+      classes: classes,
+      enrolledClassIdsByStudent: enrolled,
+      enrolledClassIdsByTerm: enrolledByTerm,
+      assignmentsByClass: assignmentsByClass,
+      fallbackTeacherByClass: fallbackTeacherByClass,
+      lessonClasses: {
+        for (final entry in classesCache.registry.entries)
+          entry.key: ClassData.fromJson(entry.value.data()!),
+      },
+      globalState: GlobalState.fromJson(
+        (await firestore.collection('global').doc('state').get()).data()!,
+      ),
+    );
+
+    var numUpdated = 0;
+    _teacherInvoiceMismatches.clear();
+    final currency = NumberFormat.currency(symbol: r'$');
+    for (final teacherEntry in teachersCache.registry.entries) {
+      final teacherId = teacherEntry.key;
+      final teacher = TeacherData.fromJson(teacherEntry.value.data()!);
+      final monthIds = <String>{
+        ...?pay.byTeacher[teacherId]?.keys,
+        for (final monthId in teacher.invoiceIds.keys)
+          if (_teacherMonthStart(monthId) case final start?
+              when !start.isBefore(teacherPayStartMonth))
+            monthId,
+      };
+      for (final monthId in monthIds) {
+        final monthPay = pay.payFor(teacherId, monthId);
+        final entries = monthPay?.entries(classNames) ?? const <InvoiceEntry>[];
+        final amount = monthPay?.amount ?? 0;
+        final existingId = teacher.invoiceIds[monthId];
+        final existingDocument = existingId == null
+            ? null
+            : await invoices.doc(existingId).get();
+        final existingData = existingDocument?.data();
+
+        if (existingData != null) {
+          final existing = TeacherInvoiceData.fromJson(existingData);
+          final unchanged =
+              (existing.amtDue - amount).abs() < 0.005 &&
+              _sameInvoiceEntries(existing.entries, entries);
+          if (invoiceIsIssued(existingData)) {
+            if (!unchanged) {
+              _teacherInvoiceMismatches[existingId!] =
+                  'Sent as ${currency.format(existing.amtDue)}, but sent '
+                  'student invoices now add up to ${currency.format(amount)}. '
+                  'Sent invoices are not changed; settle the difference '
+                  'manually.';
+            }
+            teachersInvoiceCache.registry[existingId!] = existingDocument!;
+            continue;
+          }
+          if (monthPay == null || amount <= 0) {
+            // Nothing is owed any more and the invoice was never sent.
+            final batch = firestore.batch()
+              ..delete(existingDocument!.reference)
+              ..update(teacherEntry.value.reference, <String, Object?>{
+                'invoiceIds.$monthId': FieldValue.delete(),
+              });
+            await batch.commit();
+            teachersInvoiceCache.registry.remove(existingId);
+            numUpdated++;
+            continue;
+          }
+          if (unchanged) {
+            teachersInvoiceCache.registry[existingId!] = existingDocument!;
+            continue;
+          }
+          await updateDraftInvoice(
+            existingDocument!.reference,
+            <String, Object?>{
+              'amtDue': amount,
+              'entries': <JSON>[
+                for (final entry in entries)
+                  <String, Object?>{
+                    'amt': entry.amt,
+                    'desc': entry.desc,
+                    'qty': entry.qty,
+                    'rate': entry.rate,
+                  },
+              ],
+              'teacherId': teacherId,
+              'billingPeriod': monthId,
+              'paySources': [
+                for (final source in monthPay.sources) source.toJson(),
+              ],
+            },
+          );
+          teachersInvoiceCache.registry[existingId!] = await existingDocument
+              .reference
+              .get();
+          numUpdated++;
+          continue;
+        }
+
+        if (monthPay == null || amount <= 0) {
+          if (existingId != null) {
+            // The linked invoice no longer exists.
+            await teacherEntry.value.reference.update(<String, Object?>{
+              'invoiceIds.$monthId': FieldValue.delete(),
+            });
+            numUpdated++;
+          }
+          continue;
+        }
+        final reference = await newInvoiceDocumentReference(invoices);
         final generatedAt = DateTime.now();
-
-        /// Save or Update
-
-        DocumentSnapshot<JSON>? existingInvoice;
-        DocumentReference<JSON> docRef;
-        final candidate = TeacherInvoiceData(
+        final invoice = TeacherInvoiceData(
           invoiceDateFormatted: generatedAt.toTimestampStringShort(),
-          amtDue: payout,
+          amtDue: amount,
           dueDateFormatted: generatedAt
               .add(const Duration(days: 14))
               .toTimestampStringShort(),
           invoiceStatus: InvoiceStatus.pendingBilling,
-          entries: [
-            for (final e in monthEntry.value.entries)
-              (
-                amt: e.value * rate,
-                rate: rate,
-                qty: e.value,
-                desc: ClassData.fromJson(
-                  (await classesCache.get(e.key)).data()!,
-                ).name,
-              ),
-          ],
-          invoiceId: '',
-          agencyName: teacherData.agencyName.isNotEmpty
-              ? teacherData.agencyName
-              : teacherData.name,
-          agencyContact: teacherData.agencyContact,
-          agencyEmail: teacherData.agencyEmail,
-          agencyAddress: teacherData.agencyAddress,
+          entries: entries,
+          invoiceId: reference.id,
+          agencyName: teacher.agencyName.isNotEmpty
+              ? teacher.agencyName
+              : teacher.name,
+          agencyContact: teacher.agencyContact,
+          agencyEmail: teacher.agencyEmail,
+          agencyAddress: teacher.agencyAddress,
+          lifecycle: InvoiceLifecycle.generated(
+            status: InvoiceStatus.pendingBilling,
+            isManual: false,
+            generatedAt: generatedAt,
+            source: 'teacher_pay_from_student_invoices',
+          ),
         );
-
-        if (teacherData.invoiceIds.containsKey(monthEntry.key)) {
-          docRef = firestore
-              .collection('global')
-              .doc('archives')
-              .collection('invoices')
-              .doc(teacherData.invoiceIds[monthEntry.key]);
-          existingInvoice = await docRef.get();
-          final existing = TeacherInvoiceData.fromJson(existingInvoice.data()!);
-          if (!forceAll && invoicePayloadMatches(existing, candidate)) {
-            continue;
-          }
-        }
-
+        final batch = firestore.batch()
+          ..set(reference, <String, Object?>{
+            ...invoice.toJson(),
+            'teacherId': teacherId,
+            'billingPeriod': monthId,
+            'paySources': [
+              for (final source in monthPay.sources) source.toJson(),
+            ],
+          })
+          ..update(teacherEntry.value.reference, <String, Object?>{
+            'invoiceIds.$monthId': reference.id,
+          });
+        await batch.commit();
+        teachersInvoiceCache.registry[reference.id] = await reference.get();
         numUpdated++;
-        docRef = firestore
-            .collection('global')
-            .doc('archives')
-            .collection('invoices')
-            .doc();
-        await docRef.set(candidate.toJson()..['invoiceId'] = docRef.id);
-        teachersInvoiceCache.registry[docRef.id] = await docRef.get();
-
-        await teacherEntry.value.reference.update({
-          'invoiceIds.${monthEntry.key}': docRef.id,
-        });
-
-        teachersCache.registry[teacherEntry.key] = await teacherEntry
-            .value
-            .reference
-            .get();
       }
+      teachersCache.registry[teacherId] = await teacherEntry.value.reference
+          .get();
     }
-    sessionsMap
-      ..clear()
-      ..addAll(newSessions);
-
+    _teacherPay = pay;
     return numUpdated;
   }
-}
 
-class IWBlankPage extends m.BlankPage {
-  final Widget child;
-  const IWBlankPage({
-    required this.child,
-    super.key,
-  });
+  /// The first day of an `M-YYYY` month ID, or null when it is malformed.
+  DateTime? _teacherMonthStart(String monthId) {
+    final parts = monthId.split('-');
+    if (parts.length != 2) return null;
+    final month = int.tryParse(parts[0]);
+    final year = int.tryParse(parts[1]);
+    if (month == null || year == null || month < 1 || month > 12) return null;
+    return DateTime(year, month);
+  }
 
-  @override
-  Widget createPageContent(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(20),
-      child: child,
-    );
+  bool _sameInvoiceEntries(List<InvoiceEntry> left, List<InvoiceEntry> right) {
+    if (left.length != right.length) return false;
+    for (var index = 0; index < left.length; index++) {
+      final a = left[index], b = right[index];
+      if (a.desc != b.desc ||
+          a.qty != b.qty ||
+          (a.rate - b.rate).abs() >= 0.005 ||
+          (a.amt - b.amt).abs() >= 0.005) {
+        return false;
+      }
+    }
+    return true;
   }
 }

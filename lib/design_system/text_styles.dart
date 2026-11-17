@@ -40,6 +40,13 @@ final TextStyle body2 = TextStyle(
   fontSize: 16,
 );
 
+final TextStyle caption = TextStyle(
+  color: AxisColors.white50.withValues(alpha: 0.55),
+  fontFamily: 'Urbanist',
+  fontWeight: FontWeight.w400,
+  fontSize: 14,
+);
+
 final TextStyle body3 = TextStyle(
   color: AxisColors.blackPurple50,
   fontFamily: 'Urbanist',

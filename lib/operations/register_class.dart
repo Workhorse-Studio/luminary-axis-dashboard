@@ -4,6 +4,7 @@ Future<void> registerStudentForClass({
   required String studentId,
   required String classId,
   required int initialSessionsCount,
+  DateTime? effectiveAt,
 }) async {
   await runArmTrackedAction<void>(
     feature: 'class_roster',
@@ -20,17 +21,11 @@ Future<void> registerStudentForClass({
       'initialSessionsCount': initialSessionsCount,
     },
     action: () async {
-      await firestore.collection('users').doc(studentId).update({
-        'initialSessionCount.$classId': initialSessionsCount,
-        'withdrawn.$classId': false,
-      });
-      await firestore.collection('classes').doc(classId).update({
-        'students': FieldValue.arrayUnion([studentId]),
-      });
-      await upsertCurrentTermAllocation(
+      await classRosterRepository.registerStudent(
         classId: classId,
         studentId: studentId,
         sessionCount: initialSessionsCount,
+        effectiveAt: effectiveAt,
       );
     },
   );

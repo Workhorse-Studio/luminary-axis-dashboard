@@ -126,9 +126,53 @@ void main() {
           ),
         ],
       );
-      expect(monthKeyToTermIndex(gs, '31-3-2026__s003'), 0);
+      expect(monthKeyToTermIndex(gs, '30-3-2026__s003'), 0);
+      // T1 ends at 00:00 on 31 March, so that day belongs to the next term.
+      expect(monthKeyToTermIndex(gs, '31-3-2026__s003'), 1);
       expect(monthKeyToTermIndex(gs, '1-4-2026__s001'), 1);
       expect(monthKeyToTermIndex(gs, '1-12-2026__s001'), 1);
+    });
+
+    test('timestampToTermIndex excludes the term end day', () {
+      final gs = GlobalState(
+        currentTermNum: 1,
+        terms: [
+          TermData(
+            termName: 'T1',
+            termStartDate: DateTime(2026, 1, 1).millisecondsSinceEpoch,
+            termEndDate: DateTime(2026, 3, 31).millisecondsSinceEpoch,
+          ),
+          TermData(
+            termName: 'T2',
+            termStartDate: DateTime(2026, 4, 1).millisecondsSinceEpoch,
+            termEndDate: DateTime(2026, 6, 30).millisecondsSinceEpoch,
+          ),
+        ],
+      );
+
+      expect(
+        timestampToTermIndex(
+          gs,
+          DateTime(2026, 3, 30, 23, 59).millisecondsSinceEpoch,
+        ),
+        0,
+      );
+      // 31 March falls between T1's end and T2's start.
+      expect(
+        timestampToTermIndex(
+          gs,
+          DateTime(2026, 3, 31, 12).millisecondsSinceEpoch,
+        ),
+        isNull,
+      );
+      expect(
+        timestampToTermIndex(gs, DateTime(2026, 4, 1).millisecondsSinceEpoch),
+        1,
+      );
+      expect(
+        timestampToTermIndex(gs, DateTime(2027, 1, 1).millisecondsSinceEpoch),
+        isNull,
+      );
     });
 
     test(
@@ -159,8 +203,7 @@ void main() {
         );
         final shiftMillis =
             DateTime(2026, 3, 15).millisecondsSinceEpoch -
-            terms[1].termStartDate +
-            1000;
+            terms[1].termStartDate;
 
         expect(updated.map((term) => term.termName), ['T1', 'T2', 'T3']);
         expect(updated[1].termStartDate, terms[1].termStartDate + shiftMillis);
@@ -195,7 +238,7 @@ void main() {
         currentTabIndex: 0,
         newEndDateMillis: newEndDateMillis,
       );
-      final shiftMillis = newEndDateMillis - terms[1].termStartDate + 1000;
+      final shiftMillis = newEndDateMillis - terms[1].termStartDate;
 
       expect(updated.map((term) => term.termName), ['T1', 'T2', 'T3']);
       expect(updated[1].termStartDate, terms[1].termStartDate + shiftMillis);
@@ -272,6 +315,57 @@ void main() {
           ),
         ),
       );
+    });
+  });
+
+  group('contact number and postal code normalisation', () {
+    test('drops the ".0" a spreadsheet import adds to numbers', () {
+      expect(normalizeContactNumber('90000001.0'), '90000001');
+      expect(normalizeContactNumber(90000001.0), '90000001');
+      expect(normalizeContactNumber(90000001), '90000001');
+      expect(normalizeContactNumber(' 90000001.00 '), '90000001');
+    });
+
+    test('removes spaces and dashes from plain numbers, keeping "+"', () {
+      expect(normalizeContactNumber('9000 0001'), '90000001');
+      expect(normalizeContactNumber('+65 9000 0001'), '+6590000001');
+      expect(normalizeContactNumber('+6590000001'), '+6590000001');
+    });
+
+    test('leaves text that is not a number untouched', () {
+      expect(normalizeContactNumber('Zheng Ning'), 'Zheng Ning');
+      expect(normalizeContactNumber(null), '');
+      expect(normalizeContactNumber('  '), '');
+    });
+
+    test('restores leading zeros of numeric postal codes', () {
+      expect(normalizePostalCode('809127'), '809127');
+      expect(normalizePostalCode(18956), '018956');
+      expect(normalizePostalCode(18956.0), '018956');
+      expect(normalizePostalCode('18956.0'), '018956');
+      expect(normalizePostalCode('S809127'), 'S809127');
+      expect(normalizePostalCode('Singapore 809127'), 'Singapore 809127');
+    });
+
+    test('student records read and write normalised values', () {
+      final student = StudentData.fromJson(<String, Object?>{
+        'role': 'student',
+        'name': 'Test',
+        'email': 'parent@example.com',
+        'invoiceIds': <String?>[],
+        'studentContactNo': '90000002.0',
+        'parentContactNo': 90000001.0,
+        'parentName': 'Parent',
+        'withdrawn': <String, bool>{},
+        'address': 'Address',
+        'postalCode': 18956,
+        'school': 'School',
+        'subjectCombi': 'Maths',
+      });
+      expect(student.studentContactNo, '90000002');
+      expect(student.parentContactNo, '90000001');
+      expect(student.postalCode, '018956');
+      expect(student.toJson()['parentContactNo'], '90000001');
     });
   });
 }

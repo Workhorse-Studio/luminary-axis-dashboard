@@ -13,8 +13,9 @@ class StudentInvoiceData extends JSONSerialisable {
   final String dueDateFormatted;
   final List<InvoiceEntry> entries;
   final InvoiceStatus invoiceStatus;
+  final InvoiceLifecycle lifecycle;
 
-  const StudentInvoiceData({
+  StudentInvoiceData({
     required this.invoiceDateFormatted,
     required this.address,
     required this.amtPayable,
@@ -26,7 +27,19 @@ class StudentInvoiceData extends JSONSerialisable {
     required this.studentName,
     required this.invoiceStatus,
     required this.terms,
-  }) : invoiceType = 'student';
+    InvoiceLifecycle? lifecycle,
+  }) : invoiceType = 'student',
+       lifecycle =
+           lifecycle ??
+           InvoiceLifecycle.generated(
+             status: invoiceStatus,
+             isManual:
+                 invoiceId.startsWith('MANUAL-') ||
+                 terms.toLowerCase() == 'custom',
+             generatedAt: parseInvoiceLifecycleFormattedDate(
+               invoiceDateFormatted,
+             ),
+           );
 
   StudentInvoiceData.fromJson(JSON json)
     : invoiceType = (json['invoiceType'] as String?) ?? 'student',
@@ -40,6 +53,17 @@ class StudentInvoiceData extends JSONSerialisable {
       invoiceDateFormatted = json['invoiceDateFormatted'] as String,
       terms = json['terms'] as String,
       dueDateFormatted = json['dueDateFormatted'] as String,
+      lifecycle = InvoiceLifecycle.fromJson(
+        json,
+        fallbackStatus: InvoiceStatus.fromJson(
+          (json['invoiceStatus'] as String?) ??
+              InvoiceStatus.pendingBilling.name,
+        ),
+        fallbackFormattedDate: (json['invoiceDateFormatted'] as String?) ?? '',
+        fallbackIsManual:
+            ((json['invoiceId'] as String?) ?? '').startsWith('MANUAL-') ||
+            ((json['terms'] as String?) ?? '').toLowerCase() == 'custom',
+      ),
       entries = (json['entries'] as List)
           .map((e) => e as Map)
           .map(
@@ -65,6 +89,7 @@ class StudentInvoiceData extends JSONSerialisable {
     'terms': terms,
     'dueDateFormatted': dueDateFormatted,
     'invoiceStatus': invoiceStatus.name,
+    ...lifecycle.toJson(),
     'entries': entries
         .map(
           (e) => {

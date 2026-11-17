@@ -1,5 +1,22 @@
 part of axis_dashboard;
 
+/// The description printed on a student invoice line: the class name with
+/// the billing period it covers, e.g. "H2/HL Mathematics (Term 4)".
+///
+/// Only the printed label changes. The stored description stays the bare
+/// class name because teacher pay and invoice regeneration match lines to
+/// classes by it. Custom invoices and the registration fee have no period.
+String studentInvoiceLineLabel(InvoiceEntry entry, String terms) =>
+    doc.studentInvoiceLineLabel(
+      doc.InvoiceLine(
+        description: entry.desc,
+        quantity: entry.qty,
+        rate: entry.rate,
+        amount: entry.amt,
+      ),
+      terms,
+    );
+
 class StudentInvoiceWidget extends StatelessWidget {
   final bool maskEditableFields;
   final StudentInvoiceData studentInvoiceData;
@@ -49,6 +66,8 @@ class StudentInvoiceWidget extends StatelessWidget {
       paymentDateLabel: 'Due Date',
       paymentDateFormatted: studentInvoiceData.dueDateFormatted,
       entries: overrideEntries ?? studentInvoiceData.entries,
+      describeEntry: (entry) =>
+          studentInvoiceLineLabel(entry, studentInvoiceData.terms),
       descriptionFieldBuilder: descriptionFieldBuilder,
       quantityFieldBuilder: quantityFieldBuilder,
       rateFieldBuilder: rateFieldBuilder,
@@ -516,6 +535,7 @@ class _InvoiceTemplate extends StatelessWidget {
   final String terms;
   final String paymentDateLabel;
   final String paymentDateFormatted;
+  final String Function(InvoiceEntry entry)? describeEntry;
   final Widget Function(BuildContext context, int index, InvoiceEntry entry)?
   descriptionFieldBuilder;
   final Widget Function(BuildContext context, int index, InvoiceEntry entry)?
@@ -538,6 +558,7 @@ class _InvoiceTemplate extends StatelessWidget {
     required this.terms,
     required this.paymentDateLabel,
     required this.paymentDateFormatted,
+    this.describeEntry,
     this.descriptionFieldBuilder,
     this.quantityFieldBuilder,
     this.rateFieldBuilder,
@@ -550,8 +571,7 @@ class _InvoiceTemplate extends StatelessWidget {
   Widget build(BuildContext context) {
     final normalizedTerms = terms.trim();
     final showTermsLine =
-        normalizedTerms.isNotEmpty &&
-        normalizedTerms.toLowerCase() != 'custom';
+        normalizedTerms.isNotEmpty && normalizedTerms.toLowerCase() != 'custom';
     final List<DataRow> invoiceRows = [];
     for (int i = 0; i < entries.length; i++) {
       invoiceRows.add(
@@ -566,7 +586,7 @@ class _InvoiceTemplate extends StatelessWidget {
             DataCell(
               descriptionFieldBuilder?.call(context, i, entries[i]) ??
                   Text(
-                    entries[i].desc,
+                    describeEntry?.call(entries[i]) ?? entries[i].desc,
                     style: handleFonts(body3),
                   ),
             ),

@@ -19,12 +19,16 @@ class TermDetailsPageState extends State<TermDetailsPage> {
       .collection('allocations');
   final Map<String, TextEditingController> controllers = {};
   final Map<String, String> classIdToTeacherNameMap = {};
-  final TextEditingController filterStudentMenuController =
-          TextEditingController(text: 'None'),
-      filterClassMenuController = TextEditingController(text: 'None'),
+  final TextEditingController searchController = TextEditingController();
+  final TextEditingController filterClassMenuController = TextEditingController(
+        text: 'None',
+      ),
       filterISCMenuController = TextEditingController(),
       filterFSCMenuController = TextEditingController(),
       allocateAllSessionsController = TextEditingController();
+  Timer? _searchTimer;
+  String _searchQuery = '';
+  Set<StudentLevel?> _selectedLevels = <StudentLevel?>{};
 
   final TextEditingController termNameController = TextEditingController();
 
@@ -44,12 +48,34 @@ class TermDetailsPageState extends State<TermDetailsPage> {
         .doc(id)
         .get()),
   );
-  List<(DocumentSnapshot<JSON>, String)> visibleRows = [];
+
+  /// Student rows in the current view, keyed by student and class. Every term
+  /// tab renders the same rows, so keying them stops each tab adding a copy.
+  final Map<String, (DocumentSnapshot<JSON>, String)> _visibleRowsByKey = {};
+  int _visibleRowsGeneration = 0;
+  Iterable<(DocumentSnapshot<JSON>, String)> get visibleRows =>
+      _visibleRowsByKey.values;
   List<Widget> tabViews = [];
 
   @override
+  void dispose() {
+    _searchTimer?.cancel();
+    searchController.dispose();
+    filterClassMenuController.dispose();
+    filterISCMenuController.dispose();
+    filterFSCMenuController.dispose();
+    allocateAllSessionsController.dispose();
+    termNameController.dispose();
+    for (final controller in controllers.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    visibleRows.clear();
+    _visibleRowsByKey.clear();
+    _visibleRowsGeneration++;
 
     return FutureBuilderTemplate(
       future: () async {
@@ -57,6 +83,11 @@ class TermDetailsPageState extends State<TermDetailsPage> {
         globalState ??= GlobalState.fromJson(
           (await firestore.collection('global').doc('state').get()).data()!,
         );
+        // Open on the term running today rather than the oldest term.
+        currentTabIndex = monthKeyToTermIndex(
+          globalState!,
+          DateTime.now().toTimestampStringShort(),
+        ).clamp(0, globalState!.terms.length - 1);
         await allocationsCache.initAll(collection: allocsColl);
         await classesCache.initAll(collection: firestore.collection('classes'));
         await studentsCache.initAll(
@@ -144,7 +175,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                     context: context,
                     builder: (_) => ConfirmationDialog(
                       confirmationMsg:
-                          'Are you sure you want to adjust the term end date? This will shift all subsequent term start/end dates.',
+                          'End ${globalState!.terms[currentTabIndex].termName} at 00:00 on ${DateFormat('d MMM yyyy').format(endDate)}? Sessions on that day will belong to the next term, and all later term dates will shift to match.',
                     ),
                   );
                   if (confirm == null || !confirm) return;
@@ -239,21 +270,23 @@ class TermDetailsPageState extends State<TermDetailsPage> {
           AxisButton.text(
             label: 'Create New Term',
             onPressed: () async {
-              String recursivelyNameNewTerm(String prevName) {
-                final dupNames = globalState!.terms.where(
-                  (t) => t.termName == prevName,
-                );
-                if (dupNames.isNotEmpty) {
-                  return recursivelyNameNewTerm('$prevName ${dupNames.length}');
-                } else {
-                  return prevName;
-                }
-              }
-
-              String termName = recursivelyNameNewTerm(
-                'Term ${currentTabIndex + 2}',
+              final lastTerm = globalState!.terms.last;
+              // The new term starts on the day the last one ends.
+              final termStartDate = lastTerm.termEndDate;
+              final termEndDate =
+                  termStartDate + const Duration(days: 30 * 3).inMilliseconds;
+              final termName = await showDialog<String>(
+                context: context,
+                builder: (_) => NewTermDialog(
+                  existingNames: {
+                    for (final term in globalState!.terms) term.termName,
+                  },
+                  suggestedName: suggestNextTermName(globalState!.terms),
+                  startDate: DateTime.fromMillisecondsSinceEpoch(termStartDate),
+                  endDate: DateTime.fromMillisecondsSinceEpoch(termEndDate),
+                ),
               );
-              await studentsCache.initAll();
+              if (termName == null) return;
               final allocs = {
                 for (final cl in classesCache.registry.entries)
                   cl.key: {
@@ -274,14 +307,9 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                 'terms': [
                   ...globalState!.terms.map((t) => t.toJson()),
                   TermData(
-                    termEndDate:
-                        globalState!.terms.last.termEndDate +
-                        Duration(days: 1).inMilliseconds +
-                        Duration(days: 30 * 3).inMilliseconds,
+                    termEndDate: termEndDate,
                     termName: termName,
-                    termStartDate:
-                        globalState!.terms.last.termEndDate +
-                        Duration(days: 1).inMilliseconds,
+                    termStartDate: termStartDate,
                   ).toJson(),
                 ],
               });
@@ -321,6 +349,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
         ],
         body: (context) => DefaultTabController(
           length: globalState == null ? 0 : globalState!.terms.length,
+          initialIndex: currentTabIndex,
           child: SizedBox(
             width: MediaQuery.of(context).size.width,
             height: MediaQuery.of(context).size.height,
@@ -334,20 +363,31 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                     padding: const EdgeInsetsGeometry.only(left: 40, right: 40),
                     child: Row(
                       children: [
-                        createFilterMenu(
-                          context,
-                          controller: filterStudentMenuController,
-                          entries: [
-                            for (final studentEntry
-                                in studentsCache.registry.entries)
-                              DropdownMenuEntry(
-                                label: StudentData.fromJson(
-                                  studentEntry.value.data()!,
-                                ).name,
-                                value: studentEntry.value,
-                                style: menuEntryStyle,
-                              ),
-                          ],
+                        SizedBox(
+                          width: 360,
+                          height: 44,
+                          child: TextField(
+                            key: const ValueKey('term-student-search'),
+                            controller: searchController,
+                            onChanged: _scheduleSearch,
+                            onSubmitted: _applySearch,
+                            style: body2,
+                            textInputAction: TextInputAction.search,
+                            decoration: axisInputDecoration(
+                              hintText: 'Filter students',
+                              prefixIcon: const Icon(Icons.search, size: 20),
+                              suffixIcon: _searchQuery.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: 'Clear student filter',
+                                      onPressed: () {
+                                        searchController.clear();
+                                        _applySearch('');
+                                      },
+                                      icon: const Icon(Icons.close, size: 20),
+                                    ),
+                            ),
+                          ),
                         ),
                         const SizedBox(width: 30),
                         createFilterMenu(
@@ -364,6 +404,12 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                 style: menuEntryStyle,
                               ),
                           ],
+                        ),
+                        const SizedBox(width: 20),
+                        LevelFilterMenu(
+                          selected: _selectedLevels,
+                          onChanged: (levels) =>
+                              setState(() => _selectedLevels = levels),
                         ),
                         const Spacer(),
                         SizedBox(
@@ -408,11 +454,12 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                               final int sc = int.parse(
                                 allocateAllSessionsController.text.trim(),
                               );
-                              final bool res = await showDialog(
+                              final targets = visibleRows.toList();
+                              final res = await showDialog<bool>(
                                 context: context,
                                 builder: (_) => ConfirmationDialog(
                                   confirmationMsg:
-                                      "This action will allocate $sc sessions for every student visible in the current view (${visibleRows.length} students). Are you sure you want to continue?",
+                                      "This action will allocate $sc sessions for every student visible in the current view (${targets.length} students). Are you sure you want to continue?",
                                 ),
                               );
                               final allocDoc = await allocationsCache.get(
@@ -422,8 +469,8 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                   (!allocDoc.exists || allocDoc.data() == null)
                                   ? TermAllocation(sessions: {})
                                   : TermAllocation.fromJson(allocDoc.data()!);
-                              if (res) {
-                                for (final row in visibleRows) {
+                              if (res == true) {
+                                for (final row in targets) {
                                   final studentId = row.$1.id;
                                   final classId = row.$2;
                                   if (!allocData.sessions.containsKey(
@@ -458,6 +505,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                     SnackBar(content: Text(msg)),
                                   );
                                 }
+                                if (mounted) setState(() {});
                               } else {
                                 msg = 'Action cancelled.';
                               }
@@ -520,7 +568,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                       }(),
                       builder: (context, snapshot) => TabBarView(
                         key: ValueKey(
-                          '${filterClassMenuController.text}-${filterStudentMenuController.text}-${snapshot.data!.sessions}',
+                          '${filterClassMenuController.text}-$_searchQuery-${termLevelFilterLabel(_selectedLevels)}-${snapshot.data!.sessions}',
                         ),
                         children: rebuildTabViews(snapshot.data!),
                       ),
@@ -546,7 +594,14 @@ class TermDetailsPageState extends State<TermDetailsPage> {
             Expanded(
               child: FutureBuilderTemplate(
                 future: () async {
+                  final generation = _visibleRowsGeneration;
                   final List<DataRow> rows = [];
+                  // Remaining sessions include unused sessions carried over
+                  // from earlier terms, which are never billed again.
+                  final allocationsByTerm = {
+                    ...await loadTermAllocations(),
+                    globalState!.terms[currentTabIndex].termName: allocData,
+                  };
                   for (final entry in classesCache.registry.entries) {
                     final cd = (await classesCache.get(
                       entry.key,
@@ -554,6 +609,12 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                     final classData = ClassData.fromJson(
                       cd.data()!,
                     );
+                    final termBalances = sessionBalancesByTerm(
+                      classId: cd.id,
+                      classData: classData,
+                      globalState: globalState!,
+                      allocationsByTerm: allocationsByTerm,
+                    )[currentTabIndex];
                     if (filterClassMenuController.text != 'None' &&
                         filterClassMenuController.text != classData.name) {
                       continue;
@@ -617,14 +678,24 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                       final studentData = StudentData.fromJson(
                         sd.data()!,
                       );
-                      if (filterStudentMenuController.text != 'None' &&
-                          filterStudentMenuController.text !=
-                              studentData.name) {
+                      if (!invoiceNameMatchesSearch(
+                        studentData.name,
+                        _searchQuery,
+                      )) {
                         continue;
                       }
                       if (studentData.withdrawn[cd.id] == true) continue;
-                      //  numEntriesAdded += 1;
-                      visibleRows.add((sd, cd.id));
+                      if (!termLevelFilterMatches(
+                        studentData.level,
+                        _selectedLevels,
+                      )) {
+                        continue;
+                      }
+                      // A build that has since been replaced must not add
+                      // rows for a view that is no longer shown.
+                      if (generation == _visibleRowsGeneration) {
+                        _visibleRowsByKey['${sd.id}|${cd.id}'] = (sd, cd.id);
+                      }
 
                       final int? sessionCount =
                           allocData.sessions[cd.id]?[sd.id];
@@ -655,7 +726,8 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                             ),
                             onTap: () async {
                               final sd = await studentsCache.get(stId);
-                              await showDialog(
+                              if (!context.mounted) return;
+                              final saved = await showDialog<bool>(
                                 context: context,
                                 builder: (_) => StudentInfoDialog(
                                   studentId: stId,
@@ -664,6 +736,19 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                       classIdToTeacherNameMap,
                                 ),
                               );
+                              if (saved != true) return;
+                              // A move changes rosters and allocations, so
+                              // reload them before redrawing the table.
+                              await studentsCache.get(stId, bypassCache: true);
+                              await classesCache.initAll(
+                                collection: firestore.collection('classes'),
+                                force: true,
+                              );
+                              await allocationsCache.get(
+                                globalState!.terms[currentTabIndex].termName,
+                                bypassCache: true,
+                              );
+                              if (mounted) setState(() {});
                             },
                           ),
                           DataCell(
@@ -676,16 +761,21 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                   controllers[rowKey]!.text,
                                 );
                                 if (controllers[rowKey]!.text.isEmpty) {
-                                  msg = 'Action canclled.';
+                                  msg = 'Action cancelled.';
                                   controllers[rowKey]!.text = rowData;
-                                } else if (newInt != null) {
+                                } else if (newInt != null && newInt >= 0) {
+                                  // Merged rather than updated, so a term
+                                  // without an allocation document yet is
+                                  // created instead of failing silently.
                                   await allocsColl
                                       .doc(
                                         globalState!
                                             .terms[currentTabIndex]
                                             .termName,
                                       )
-                                      .update({'${cd.id}.${sd.id}': newInt});
+                                      .set(<String, Object?>{
+                                        cd.id: <String, Object?>{sd.id: newInt},
+                                      }, SetOptions(merge: true));
                                   await allocationsCache.get(
                                     globalState!
                                         .terms[currentTabIndex]
@@ -698,7 +788,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                   setState(() {});
                                 } else {
                                   msg =
-                                      'Invalid input provided, where only a number was expected. Try again.';
+                                      'Enter a whole number of sessions (0 or more).';
                                 }
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(
@@ -736,51 +826,49 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                             ),
                           ),
                           DataCell(
-                            Text(
-                              controllers[rowKey]!.text == 'Unallocated'
-                                  ? ''
-                                  : "${int.parse(controllers[rowKey]!.text) - classData.attendance.entries.where(
-                                          (entry) => monthKeyToTermIndex(globalState!, entry.key) == currentTabIndex && entry.value.containsKey(
-                                                stId,
-                                              ) && entry.value[stId]!.isPresent,
-                                        ).length}",
-                              style: body2,
+                            _RemainingSessionsLabel(
+                              balance:
+                                  termBalances[stId] ?? SessionBalance.empty,
+                              unallocated: rowData == 'Unallocated',
                             ),
                           ),
                           DataCell(
                             AxisNMButton(
                               label: 'Withdraw',
                               onPressed: () async {
-                                final bool confirm = await showDialog(
+                                final DateTime? effectiveAt = await showDialog(
                                   context: context,
-                                  builder: (_) => ConfirmationDialog(
-                                    confirmationMsg:
-                                        'Are you sure you would like to withdraw from class "${classData.name}"?',
+                                  builder: (_) => WithdrawalConfirmationDialog(
+                                    className: classData.name,
                                   ),
                                 );
-                                final String msg;
-                                if (confirm) {
-                                  await withdrawStudentFromClass(
-                                    studentId: stId,
-                                    classId: (await classesCache.get(
+                                String msg;
+                                if (effectiveAt != null) {
+                                  try {
+                                    await withdrawStudentFromClass(
+                                      studentId: stId,
+                                      classId: (await classesCache.get(
+                                        entry.key,
+                                      )).id,
+                                      effectiveAt: effectiveAt,
+                                    );
+                                    await classesCache.get(
                                       entry.key,
-                                    )).id,
-                                  );
-                                  await classesCache.get(
-                                    entry.key,
-                                    bypassCache: true,
-                                  );
-                                  await studentsCache.get(
-                                    stId,
-                                    bypassCache: true,
-                                  );
-                                  setState(() {});
-                                  msg =
-                                      'Withdrawn student from class successfully!';
+                                      bypassCache: true,
+                                    );
+                                    await studentsCache.get(
+                                      stId,
+                                      bypassCache: true,
+                                    );
+                                    msg =
+                                        'Withdrawn student from class successfully!';
+                                  } catch (error) {
+                                    msg = withdrawalFailureMessage(error);
+                                  }
                                 } else {
                                   msg = 'Action cancelled';
                                 }
-                                if (context.mounted) {
+                                if (mounted) {
                                   ScaffoldMessenger.of(
                                     context,
                                   ).showSnackBar(
@@ -792,7 +880,7 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                                     ),
                                   );
                                 }
-                                setState(() {});
+                                if (mounted) setState(() {});
                               },
                             ),
                           ),
@@ -882,6 +970,21 @@ class TermDetailsPageState extends State<TermDetailsPage> {
     return tabViews;
   }
 
+  void _scheduleSearch(String query) {
+    _searchTimer?.cancel();
+    _searchTimer = Timer(
+      const Duration(milliseconds: 160),
+      () => _applySearch(query),
+    );
+  }
+
+  void _applySearch(String query) {
+    _searchTimer?.cancel();
+    final normalizedQuery = query.trim();
+    if (!mounted || normalizedQuery == _searchQuery) return;
+    setState(() => _searchQuery = normalizedQuery);
+  }
+
   Widget createFilterMenu<T>(
     BuildContext context, {
     required TextEditingController controller,
@@ -923,4 +1026,263 @@ class TermDetailsPageState extends State<TermDetailsPage> {
       setState(() {});
     },
   );
+}
+
+/// Confirms a new term before it is created, since creating one changes the
+/// term calendar for everyone and cannot be undone from the dashboard.
+class NewTermDialog extends StatefulWidget {
+  final Set<String> existingNames;
+  final String suggestedName;
+  final DateTime startDate;
+  final DateTime endDate;
+
+  const NewTermDialog({
+    required this.existingNames,
+    required this.suggestedName,
+    required this.startDate,
+    required this.endDate,
+    super.key,
+  });
+
+  @override
+  State<NewTermDialog> createState() => _NewTermDialogState();
+}
+
+class _NewTermDialogState extends State<NewTermDialog> {
+  late final TextEditingController nameController = TextEditingController(
+    text: widget.suggestedName,
+  );
+  String? error;
+
+  @override
+  void dispose() {
+    nameController.dispose();
+    super.dispose();
+  }
+
+  void _create() {
+    final name = nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => error = 'Enter a term name.');
+    } else if (widget.existingNames.contains(name)) {
+      setState(() => error = 'A term named "$name" already exists.');
+    } else {
+      Navigator.of(context).pop(name);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dateFormat = DateFormat('d MMM yyyy');
+    return Center(
+      child: Container(
+        width: min(420, MediaQuery.of(context).size.width - 32),
+        foregroundDecoration: dialogForegroundDecoration,
+        decoration: BoxDecoration(color: AxisColors.blackPurple50),
+        child: Material(
+          color: Colors.transparent,
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Create new term', style: heading3),
+                const SizedBox(height: 16),
+                TextField(
+                  key: const ValueKey('new-term-name'),
+                  controller: nameController,
+                  autofocus: true,
+                  style: body2,
+                  decoration: axisInputDecoration(labelText: 'Term name'),
+                  onSubmitted: (_) => _create(),
+                ),
+                if (error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    error!,
+                    style: body3.copyWith(color: Colors.redAccent),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Text(
+                  'Runs ${dateFormat.format(widget.startDate)} to '
+                  '${dateFormat.format(widget.endDate)}. Every student gets '
+                  'an unallocated slot in the new term. This changes the term '
+                  'calendar for everyone.',
+                  style: body2,
+                ),
+                const SizedBox(height: 30),
+                Row(
+                  children: [
+                    AxisNMButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      label: 'Cancel',
+                    ),
+                    const Spacer(),
+                    AxisNMButton(onPressed: _create, label: 'Create'),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The level filter's options in menu order. Null stands for students with no
+/// level recorded, who would otherwise be unreachable once a level is picked.
+final List<StudentLevel?> termLevelFilterOptions = <StudentLevel?>[
+  ...(StudentLevel.values.toList()
+    ..sort((left, right) => left.label.compareTo(right.label))),
+  null,
+];
+
+String termLevelFilterOptionLabel(StudentLevel? level) =>
+    level?.label ?? 'No level';
+
+/// The menu button's label: the selected levels in menu order, or a prompt.
+String termLevelFilterLabel(Set<StudentLevel?> selected) => selected.isEmpty
+    ? 'Select Levels'
+    : [
+        for (final option in termLevelFilterOptions)
+          if (selected.contains(option)) termLevelFilterOptionLabel(option),
+      ].join(', ');
+
+/// Whether a student at [level] is shown. No selection shows everyone.
+bool termLevelFilterMatches(
+  StudentLevel? level,
+  Set<StudentLevel?> selected,
+) => selected.isEmpty || selected.contains(level);
+
+/// A dropdown of level checkboxes. It stays open while levels are ticked, so
+/// several can be chosen in one go.
+class LevelFilterMenu extends StatelessWidget {
+  final Set<StudentLevel?> selected;
+  final ValueChanged<Set<StudentLevel?>> onChanged;
+
+  const LevelFilterMenu({
+    required this.selected,
+    required this.onChanged,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final label = termLevelFilterLabel(selected);
+    return MenuAnchor(
+      style: MenuStyle(
+        side: const WidgetStatePropertyAll(
+          BorderSide(color: AxisColors.blackPurple20),
+        ),
+        backgroundColor: const WidgetStatePropertyAll(
+          AxisColors.blackPurple30,
+        ),
+      ),
+      menuChildren: [
+        for (final option in termLevelFilterOptions)
+          CheckboxMenuButton(
+            key: ValueKey(
+              'term-level-option-${termLevelFilterOptionLabel(option)}',
+            ),
+            value: selected.contains(option),
+            closeOnActivate: false,
+            style: menuEntryStyle,
+            onChanged: (checked) => onChanged(
+              checked == true
+                  ? {...selected, option}
+                  : ({...selected}..remove(option)),
+            ),
+            child: Text(termLevelFilterOptionLabel(option)),
+          ),
+        if (selected.isNotEmpty)
+          MenuItemButton(
+            key: const ValueKey('term-level-clear'),
+            style: menuEntryStyle,
+            leadingIcon: const Icon(Icons.close, size: 18),
+            onPressed: () => onChanged(<StudentLevel?>{}),
+            child: const Text('Clear levels'),
+          ),
+      ],
+      builder: (context, controller, _) => Tooltip(
+        message: selected.isEmpty ? '' : label,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 180, maxWidth: 320),
+          child: OutlinedButton.icon(
+            key: const ValueKey('term-level-filter'),
+            onPressed: () =>
+                controller.isOpen ? controller.close() : controller.open(),
+            iconAlignment: IconAlignment.end,
+            icon: const Icon(Icons.arrow_drop_down),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 48),
+              foregroundColor: AxisColors.lilacPurple20,
+              side: BorderSide(
+                color: AxisColors.blackPurple30.withValues(alpha: 0.8),
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+              padding: const EdgeInsets.only(left: 20, right: 12),
+            ),
+            label: Text(
+              label,
+              style: body2,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Sessions a student has left in the term: the term's allocation plus any
+/// unused sessions carried over (not billed again), minus those attended.
+class _RemainingSessionsLabel extends StatelessWidget {
+  const _RemainingSessionsLabel({
+    required this.balance,
+    required this.unallocated,
+  });
+
+  final SessionBalance balance;
+  final bool unallocated;
+
+  @override
+  Widget build(BuildContext context) {
+    if (unallocated && balance.carriedIn == 0 && balance.used == 0) {
+      return const SizedBox();
+    }
+    final lines = <String>[
+      if (balance.carriedIn > 0)
+        '${balance.carriedIn} carried over (not billed)',
+      '${balance.used} of ${balance.available} used',
+    ];
+    return Tooltip(
+      message:
+          '${balance.allocated} allocated this term + ${balance.carriedIn} '
+          'carried over = ${balance.available} available; '
+          '${balance.used} attended.',
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${balance.remaining}',
+            style: body2.copyWith(
+              color: balance.remaining <= 0 ? Colors.redAccent : null,
+            ),
+          ),
+          Text(
+            lines.join(' · '),
+            style: caption.copyWith(color: AxisColors.blackPurple20),
+          ),
+        ],
+      ),
+    );
+  }
 }

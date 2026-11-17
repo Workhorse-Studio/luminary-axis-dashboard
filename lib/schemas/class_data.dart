@@ -4,8 +4,7 @@ enum AttendanceType {
   absent,
   presentPhysical,
   presentOnline,
-  presentRecording
-  ;
+  presentRecording;
 
   static AttendanceType fromJson(String val) => switch (val) {
     'absent' => absent,
@@ -72,8 +71,7 @@ class ClassData extends JSONSerialisable {
         : {
             for (final entry in attendance.entries)
               entry.key: {
-                for (final e in entry.value.entries)
-                  e.key: e.value.toString(),
+                for (final e in entry.value.entries) e.key: e.value.toString(),
               },
           },
   };

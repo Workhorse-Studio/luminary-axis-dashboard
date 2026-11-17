@@ -72,6 +72,12 @@ void main({bool useIntegrationBinding = true}) {
           reason: 'Opening Billings must not generate or mutate invoices',
         );
 
+        await tester.tap(
+          find.byKey(const ValueKey('invoice-grouping-toggle')),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('E2E Term'), findsOneWidget);
+
         const updatedTerm = TermData(
           termName: 'E2E Term Updated',
           termStartDate: 1735689600000,
@@ -91,11 +97,8 @@ void main({bool useIntegrationBinding = true}) {
           tester,
           find.textContaining('invoices were updated.'),
         );
-        await tester.tap(
-          find.byKey(const ValueKey('invoice-grouping-toggle')),
-        );
-        await tester.pump(const Duration(milliseconds: 200));
         expect(find.text(updatedTerm.termName), findsOneWidget);
+        expect(find.text('E2E Term'), findsNothing);
 
         expect(find.text('E2E Client 00'), findsOneWidget);
         expect(find.text('E2E Client 15'), findsOneWidget);
@@ -171,8 +174,8 @@ void main({bool useIntegrationBinding = true}) {
                       barrierDismissible: true,
                       builder: (_) => ManualInvoiceDialog(
                         students: [student, _student(98)],
-                        onSend: (_, invoice) async {
-                          sentInvoice = invoice;
+                        onSend: (drafts) async {
+                          sentInvoice = drafts.single.invoice;
                           sendAttempts++;
                           return sendAttempts > 1;
                         },
