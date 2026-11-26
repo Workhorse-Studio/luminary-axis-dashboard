@@ -1,5 +1,7 @@
 // Refresh Invoices bills a student's allocated sessions only. Attendance
 // never adds to an invoice, and a student with no allocation is not billed.
+// A student who withdraws mid-term is still billed the term's allocation
+// (operator decision, 2026-11-26).
 import 'package:axis_dashboard/main.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -117,5 +119,50 @@ void main() {
       );
       expect(student.invoiceIds, [null], reason: id);
     }
+  });
+  test('a mid-term withdrawal keeps the full term allocation billed', () async {
+    await ClassRosterRepository(
+      database: db,
+      clock: () => DateTime(2026, 3, 20),
+    ).withdrawStudent(
+      studentId: 'allocated',
+      classId: 'bio',
+      effectiveAt: DateTime(2026, 3, 19),
+    );
+
+    final classes = GenericCache(
+      (id) => db.collection('classes').doc(id).get(),
+    );
+    final students = GenericCache(
+      (id) => db.collection('users').doc(id).get(),
+    );
+    await classes.initAll(collection: db.collection('classes'));
+    await students.initAll(
+      query: db.collection('users').where('role', isEqualTo: 'student'),
+    );
+    final state = GlobalState.fromJson(
+      (await db.collection('global').doc('state').get()).data()!,
+    );
+    await StudentAttendanceStore().run(
+      globalState: state,
+      classesCache: classes,
+      studentCache: students,
+    );
+
+    final student = StudentData.fromJson(
+      (await db.collection('users').doc('allocated').get()).data()!,
+    );
+    expect(student.withdrawn['bio'], isTrue);
+    final invoices =
+        (await db
+                .collection('global')
+                .doc('archives')
+                .collection('invoices')
+                .get())
+            .docs
+            .map((d) => StudentInvoiceData.fromJson(d.data()))
+            .toList();
+    expect(invoices.map((i) => i.studentName), ['allocated']);
+    expect(invoices.single.entries.single.qty, 6);
   });
 }

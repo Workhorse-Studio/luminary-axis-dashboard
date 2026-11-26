@@ -272,7 +272,7 @@ class StudentDetailsPageState extends State<StudentDetailsPage> {
                                           .iscController
                                           .text
                                           .isEmpty) {
-                                        msg = 'Action canclled.';
+                                        msg = 'Action cancelled.';
                                         textControllers[rowKey]!
                                             .iscController
                                             .text = entry.value

@@ -307,12 +307,6 @@ class StudentAttendanceStore {
       for (final studentEntry in studentCache.registry.entries) {
         final studentId = studentEntry.key;
         final sd = StudentData.fromJson(studentEntry.value.data()!);
-        final isCompletelyWithdrawn = isStudentCompletelyWithdrawn(
-          studentId,
-          sd,
-          classesCache,
-        );
-
         final termName = globalState.terms[t].termName;
         final termAllocations = allocationsByTerm[termName]!;
 
@@ -406,26 +400,21 @@ class StudentAttendanceStore {
           continue;
         }
 
-        final List<InvoiceEntry> entries = isCompletelyWithdrawn
-            ? existingInvoiceData?.entries
-                      .where(
-                        (entry) => entry.desc != registrationFeeDescription,
-                      )
-                      .toList() ??
-                  <InvoiceEntry>[]
-            : openTermInvoiceEntries(
-                allocatedSessions: relevantClasses,
-                classNames: {
-                  for (final classId in relevantClasses.keys)
-                    classId: ClassData.fromJson(
-                      (await classesCache.get(classId)).data()!,
-                    ).name,
-                },
-                level: sd.level ?? StudentLevel.jc1,
-                issuedEntries: issuedEntries,
-                openEntries:
-                    existingInvoiceData?.entries ?? const <InvoiceEntry>[],
-              );
+        // Withdrawal does not change billing: a student who withdraws
+        // mid-term is still billed the term's allocated sessions
+        // (operator decision, 2026-11-26). Lower the allocation to bill less.
+        final List<InvoiceEntry> entries = openTermInvoiceEntries(
+          allocatedSessions: relevantClasses,
+          classNames: {
+            for (final classId in relevantClasses.keys)
+              classId: ClassData.fromJson(
+                (await classesCache.get(classId)).data()!,
+              ).name,
+          },
+          level: sd.level ?? StudentLevel.jc1,
+          issuedEntries: issuedEntries,
+          openEntries: existingInvoiceData?.entries ?? const <InvoiceEntry>[],
+        );
 
         if (shouldChargeRegistrationFee || shouldRetainRegistrationFee) {
           entries.add((
