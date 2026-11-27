@@ -87,7 +87,7 @@ class SyllabusPageState extends State<SyllabusPage> {
                   )
                 : Center(
                     child: Text(
-                      'No syllabus sheet to be shown.',
+                      'You have no classes to take attendance for.',
                       style: heading3,
                     ),
                   );

@@ -551,9 +551,9 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                       ),
                   ],
                 ),
-                SizedBox(
-                  width: MediaQuery.of(context).size.width,
-                  height: MediaQuery.of(context).size.height - 190,
+                // Fills the space left under the search row and term tabs
+                // (a fixed height here overflowed the page by a few px).
+                Expanded(
                   child: Align(
                     alignment: Alignment.topLeft,
                     child: FutureBuilderTemplate(
@@ -685,6 +685,15 @@ class TermDetailsPageState extends State<TermDetailsPage> {
                         continue;
                       }
                       if (studentData.withdrawn[cd.id] == true) continue;
+                      if (!studentBelongsToTerm(
+                        student: studentData,
+                        term: globalState!.terms[currentTabIndex],
+                        hasAllocation:
+                            allocData.sessions[cd.id]?.containsKey(sd.id) ??
+                            false,
+                      )) {
+                        continue;
+                      }
                       if (!termLevelFilterMatches(
                         studentData.level,
                         _selectedLevels,

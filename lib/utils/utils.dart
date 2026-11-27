@@ -530,3 +530,19 @@ extension DateUtils on DateTime {
     day,
   ).isAtSameMomentAs(DateTime(other.year, other.month, other.day));
 }
+
+/// Whether Term Details should list [student] under [term] for a class.
+/// A student who joined after the term ended is left out, so a bulk
+/// allocation on a past term cannot bill them for it. A student who already
+/// has an allocation for that term and class is always listed, so existing
+/// data stays visible and editable.
+bool studentBelongsToTerm({
+  required StudentData student,
+  required TermData term,
+  required bool hasAllocation,
+}) {
+  if (hasAllocation) return true;
+  final joined = student.onboardedAt;
+  if (joined == null || !term.hasEndDateSet) return true;
+  return joined < term.termEndDate;
+}
