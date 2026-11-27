@@ -218,6 +218,18 @@ enum Routes {
   const Routes(this.slug, this.label, this.requiredRoles, this.icon);
 }
 
+/// A link to a page that has no route here (such as `/#/students`, which
+/// only opens from a student's row, or `/#/dev` in a release build) opens
+/// the dashboard instead of failing. The dashboard sends signed-out users
+/// to the login page.
+Route<void> unknownRouteFallback(RouteSettings settings) => MaterialPageRoute(
+  settings: RouteSettings(name: Routes.dashboard.slug),
+  builder: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.login,
+    child: const DashboardPage(),
+  ),
+);
+
 class AxisDashboardApp extends StatefulWidget {
   const AxisDashboardApp({super.key});
 
@@ -267,6 +279,7 @@ class AxisDashboardAppState extends State<AxisDashboardApp> {
           ),
           Routes.login.slug: (_) => LoginPage(),
         },
+        onUnknownRoute: unknownRouteFallback,
         theme: ThemeData(
           iconButtonTheme: IconButtonThemeData(
             style: ButtonStyle(
