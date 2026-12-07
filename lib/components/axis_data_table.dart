@@ -46,8 +46,32 @@ class AxisDataTable extends StatelessWidget {
     super.key,
   });
 
-  double get _minWidth =>
-      columns.fold<double>(0, (total, column) => total + column.width) + 1;
+  static final TextStyle _headerStyle = body2.copyWith(
+    fontWeight: FontWeight.w600,
+  );
+
+  /// Each column's width: as asked, but never narrower than its header
+  /// (12 px padding each side, 1 px for the divider), so no header is cut off.
+  List<double> _columnWidths(BuildContext context) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    double headerWidth(String label) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: _headerStyle),
+        textDirection: direction,
+        textScaler: scaler,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width.ceilToDouble();
+      painter.dispose();
+      return width;
+    }
+
+    return [
+      for (final column in columns)
+        max(column.width, headerWidth(column.label) + 25),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -121,85 +145,104 @@ class AxisDataTable extends StatelessWidget {
           Expanded(
             child: rowCount == 0
                 ? Center(child: Text(emptyMessage, style: body2))
-                : Theme(
-                    data: theme.copyWith(
-                      textTheme: theme.textTheme.copyWith(bodySmall: body2),
-                    ),
-                    child: DataTable2(
-                      key: ValueKey(
-                        '$tableKey-${columns.map((c) => c.label).join('|')}',
-                      ),
-                      fixedLeftColumns: fixedLeftColumns,
-                      minWidth: _minWidth,
-                      columnSpacing: 0,
-                      horizontalMargin: 0,
-                      headingRowHeight: 48,
-                      dataRowHeight: dataRowHeight,
-                      isVerticalScrollBarVisible: true,
-                      isHorizontalScrollBarVisible: true,
-                      dividerThickness: 0.5,
-                      showCheckboxColumn: false,
-                      fixedColumnsColor: AxisColors.blackPurple50,
-                      border: TableBorder(
-                        verticalInside: BorderSide(
-                          color: AxisColors.blackPurple20.withValues(
-                            alpha: 0.3,
-                          ),
-                        ),
-                        horizontalInside: BorderSide(
-                          color: AxisColors.blackPurple20.withValues(
-                            alpha: 0.22,
-                          ),
-                        ),
-                      ),
-                      columns: [
-                        for (final column in columns)
-                          DataColumn2(
-                            fixedWidth: column.width,
-                            numeric: column.numeric,
-                            label: _TableHeaderCell(
-                              child: Text(
-                                column.label,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ),
-                      ],
-                      rows: [
-                        for (var row = 0; row < rowCount; row++)
-                          DataRow2(
-                            key: rowKey == null
-                                ? null
-                                : ValueKey('$tableKey-row-${rowKey!(row)}'),
-                            cells: [
-                              for (var column = 0;
-                                  column < columns.length;
-                                  column++)
-                                DataCell(
-                                  ColoredBox(
-                                    color:
-                                        cellColor?.call(row, column) ??
-                                        Colors.transparent,
-                                    child: _TableBodyCell(
-                                      child: Align(
-                                        alignment: columns[column].numeric
-                                            ? Alignment.centerRight
-                                            : Alignment.centerLeft,
-                                        child: cellBuilder(
-                                          context,
-                                          row,
-                                          column,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                      ],
-                    ),
+                : LayoutBuilder(
+                    builder: (context, constraints) =>
+                        _buildTable(context, theme, constraints.maxWidth),
                   ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTable(BuildContext context, ThemeData theme, double available) {
+    final widths = _columnWidths(context);
+    final total = widths.fold<double>(0, (total, width) => total + width);
+    // DataTable2 centres the scrolling columns when they are narrower than
+    // the space beside the frozen ones, leaving a gap after the frozen
+    // columns. An empty last column takes up the slack instead. (One pixel
+    // is left over: DataTable2 needs minWidth wider than its fixed columns.)
+    final filler = available.isFinite ? available - total - 1 : 0.0;
+    final fillerWidth = filler >= 1 ? filler : 0.0;
+    return Theme(
+      data: theme.copyWith(
+        textTheme: theme.textTheme.copyWith(bodySmall: body2),
+      ),
+      child: DataTable2(
+        key: ValueKey(
+          '$tableKey-${columns.map((c) => c.label).join('|')}',
+        ),
+        fixedLeftColumns: fixedLeftColumns,
+        minWidth: total + fillerWidth + 1,
+        columnSpacing: 0,
+        horizontalMargin: 0,
+        headingRowHeight: 48,
+        dataRowHeight: dataRowHeight,
+        isVerticalScrollBarVisible: true,
+        isHorizontalScrollBarVisible: true,
+        dividerThickness: 0.5,
+        showCheckboxColumn: false,
+        fixedColumnsColor: AxisColors.blackPurple50,
+        border: TableBorder(
+          verticalInside: BorderSide(
+            color: AxisColors.blackPurple20.withValues(
+              alpha: 0.3,
+            ),
+          ),
+          horizontalInside: BorderSide(
+            color: AxisColors.blackPurple20.withValues(
+              alpha: 0.22,
+            ),
+          ),
+        ),
+        columns: [
+          for (var i = 0; i < columns.length; i++)
+            DataColumn2(
+              fixedWidth: widths[i],
+              numeric: columns[i].numeric,
+              label: _TableHeaderCell(
+                child: Text(
+                  columns[i].label,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          if (fillerWidth > 0)
+            DataColumn2(
+              fixedWidth: fillerWidth,
+              // DataTable2 widens columns under 50 px unless told.
+              minWidth: fillerWidth,
+              label: const SizedBox.shrink(),
+            ),
+        ],
+        rows: [
+          for (var row = 0; row < rowCount; row++)
+            DataRow2(
+              key: rowKey == null
+                  ? null
+                  : ValueKey('$tableKey-row-${rowKey!(row)}'),
+              cells: [
+                for (var column = 0; column < columns.length; column++)
+                  DataCell(
+                    ColoredBox(
+                      color: cellColor?.call(row, column) ?? Colors.transparent,
+                      child: _TableBodyCell(
+                        child: Align(
+                          alignment: columns[column].numeric
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: cellBuilder(
+                            context,
+                            row,
+                            column,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (fillerWidth > 0) const DataCell(SizedBox.shrink()),
+              ],
+            ),
         ],
       ),
     );
