@@ -4,6 +4,7 @@ part of axis_dashboard;
 ///
 /// Concurrent loads share one request. [peek] returns the last value even
 /// when it is stale, so a page can show it at once and refresh behind it.
+/// A load that stalls is retried on a new connection ([firestoreRead]).
 class CachedValue<T> {
   CachedValue(this._load, {this.maxAge = const Duration(minutes: 2)});
 
@@ -30,7 +31,7 @@ class CachedValue<T> {
     if (existing != null) return existing;
     final generation = _generation;
     late final Future<T> load;
-    load = _load()
+    load = firestoreRead(_load)
         .then((value) {
           // After a reset (another database, a sign-out) the result is
           // returned to its caller but not kept.
@@ -69,13 +70,14 @@ class CachedValue<T> {
 class DashboardCache {
   final globalState = CachedValue<GlobalState>(
     () async => GlobalState.fromJson(
-      (await firestore.collection('global').doc('state').get()).data()!,
+      (await firestore.collection('global').doc('state').get(serverRead))
+          .data()!,
     ),
   );
 
   /// Every class, by ID.
   final classes = CachedValue<Map<String, ClassData>>(() async {
-    final snapshot = await firestore.collection('classes').get();
+    final snapshot = await firestore.collection('classes').get(serverRead);
     return <String, ClassData>{
       for (final document in snapshot.docs)
         document.id: ClassData.fromJson(document.data()),
@@ -87,7 +89,7 @@ class DashboardCache {
     final snapshot = await firestore
         .collection('users')
         .where('role', whereIn: const ['teacher', 'admin'])
-        .get();
+        .get(serverRead);
     return <String, JSON>{
       for (final document in snapshot.docs) document.id: document.data(),
     };
@@ -99,7 +101,7 @@ class DashboardCache {
     final snapshot = await firestore
         .collection('users')
         .where('role', isEqualTo: 'student')
-        .get();
+        .get(serverRead);
     return <String, JSON>{
       for (final document in snapshot.docs) document.id: document.data(),
     };
@@ -153,10 +155,12 @@ Future<Map<String, JSON>> documentsByIds(
 ) async {
   final snapshots = await Future.wait([
     for (final batch in whereInBatches(ids))
-      firestore
-          .collection(collection)
-          .where(FieldPath.documentId, whereIn: batch)
-          .get(),
+      firestoreRead(
+        () => firestore
+            .collection(collection)
+            .where(FieldPath.documentId, whereIn: batch)
+            .get(serverRead),
+      ),
   ]);
   return <String, JSON>{
     for (final snapshot in snapshots)

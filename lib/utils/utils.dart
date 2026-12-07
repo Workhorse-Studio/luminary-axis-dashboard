@@ -11,14 +11,15 @@ class GenericCache<T> {
     CollectionReference? collection,
     Query? query,
     bool force = false,
+    GetOptions? options,
   }) async {
     if (_hasInitAll && !force) {
       return;
     }
 
     final res = collection != null
-        ? (await collection.get()).docs
-        : (await query!.get()).docs;
+        ? (await collection.get(options)).docs
+        : (await query!.get(options)).docs;
     if (force) registry.clear();
     for (final item in res) {
       registry[item.id] = item as T;

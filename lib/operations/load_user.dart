@@ -41,8 +41,9 @@ Future<JSON?> loadUser({bool refresh = false}) async {
 }
 
 Future<JSON?> _readProfile(User user) async {
-  final userData = (await firestore.collection('users').doc(user.uid).get())
-      .data();
+  final userData = (await firestoreRead(
+    () => firestore.collection('users').doc(user.uid).get(serverRead),
+  )).data();
   // Only a profile is kept: an account without one is checked again later.
   if (userData != null && _profileUid == user.uid) _profile = userData;
   return userData;

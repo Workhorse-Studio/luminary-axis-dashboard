@@ -88,21 +88,31 @@ class DashboardPageState extends State<DashboardPage> {
               if (!hasLoaded) {
                 try {
                   // Independent reads, so they run side by side. The profile
-                  // was loaded on sign-in, so it is not read again.
+                  // was loaded on sign-in, so it is not read again. Each read
+                  // that stalls is retried on a new connection.
                   final (profile, _, _, _) = await (
                     loadUser(),
-                    classesCache.initAll(
-                      collection: firestore.collection('classes'),
+                    firestoreRead(
+                      () => classesCache.initAll(
+                        collection: firestore.collection('classes'),
+                        options: serverRead,
+                      ),
                     ),
-                    teachersCache.initAll(
-                      query: firestore
-                          .collection('users')
-                          .where('role', whereIn: const ['teacher', 'admin']),
+                    firestoreRead(
+                      () => teachersCache.initAll(
+                        query: firestore
+                            .collection('users')
+                            .where('role', whereIn: const ['teacher', 'admin']),
+                        options: serverRead,
+                      ),
                     ),
-                    studentsCache.initAll(
-                      query: firestore
-                          .collection('users')
-                          .where('role', isEqualTo: 'student'),
+                    firestoreRead(
+                      () => studentsCache.initAll(
+                        query: firestore
+                            .collection('users')
+                            .where('role', isEqualTo: 'student'),
+                        options: serverRead,
+                      ),
                     ),
                   ).wait;
                   name = profile!['name'] as String;
@@ -115,6 +125,8 @@ class DashboardPageState extends State<DashboardPage> {
               }
               return name;
             }(),
+            errorMsg: (_) => 'The dashboard could not be loaded.',
+            onRetry: () => setState(() => _adminLoad = null),
             builder: (context, _) => Padding(
               padding: const EdgeInsets.only(left: 40, top: 40, right: 40),
               child: SingleChildScrollView(
@@ -137,17 +149,22 @@ class DashboardPageState extends State<DashboardPage> {
                         future: _termLoad ??= () async {
                           final gs = (globalState == null)
                               ? globalState = GlobalState.fromJson(
-                                  (await firestore
-                                          .collection('global')
-                                          .doc('state')
-                                          .get())
-                                      .data()!,
+                                  (await firestoreRead(
+                                    () => firestore
+                                        .collection('global')
+                                        .doc('state')
+                                        .get(serverRead),
+                                  )).data()!,
                                 )
                               : globalState;
 
                           return currentTerm =
                               gs!.terms[gs.effectiveCurrentTermNum];
                         }(),
+                        errorMsg: (_) =>
+                            'The current term could not be loaded.',
+                        // This page's setState reads the term again.
+                        onRetry: () => setState(() {}),
                         builder: (context, snapshot) =>
                             // A term's first day is the day the previous
                             // one ended.
@@ -165,18 +182,28 @@ class DashboardPageState extends State<DashboardPage> {
                       FutureBuilderTemplate(
                         future: _pendingLoad ??= () async {
                           final results = await Future.wait([
-                            firestore
-                                .collection('global')
-                                .doc('state')
-                                .collection('pendingOnboarding')
-                                .get(),
-                            firestore.collection('templates').get(),
+                            firestoreRead(
+                              () => firestore
+                                  .collection('global')
+                                  .doc('state')
+                                  .collection('pendingOnboarding')
+                                  .get(serverRead),
+                            ),
+                            firestoreRead(
+                              () => firestore
+                                  .collection('templates')
+                                  .get(serverRead),
+                            ),
                           ]);
                           return (
                             pending: results[0].docs,
                             templates: results[1].docs,
                           );
                         }(),
+                        errorMsg: (_) =>
+                            'Pending onboarding could not be loaded.',
+                        // This page's setState reads pending onboarding again.
+                        onRetry: () => setState(() {}),
                         builder: (context, snapshot) {
                           final pending = snapshot.data!.pending;
                           final templates = snapshot.data!.templates;

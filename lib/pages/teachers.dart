@@ -152,9 +152,17 @@ class TeachersPageState extends State<TeachersPage> {
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 250),
           child: switch ((data, _error)) {
-            (null, final Object error) => Center(
+            (null, final Object error) => Align(
               key: const ValueKey('teachers-error'),
-              child: Text('Teachers could not be loaded: $error', style: body2),
+              alignment: Alignment.topLeft,
+              child: AxisLoadError(
+                message: 'Teachers could not be loaded.',
+                error: error,
+                onRetry: () {
+                  setState(() => _error = null);
+                  _load(force: true);
+                },
+              ),
             ),
             (null, _) => const AxisTableSkeleton(columns: 8),
             (final _TeachersData data, _) => _buildTable(data),

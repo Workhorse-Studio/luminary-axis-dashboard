@@ -19,6 +19,19 @@ service cloud.firestore {
 }
 ''';
 
+/// Nothing is readable, as when the connection stalls.
+const _nothingReadable = '''
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read: if false;
+      allow write: if true;
+    }
+  }
+}
+''';
+
 void main() {
   setUpAll(initializeArmClient);
 
@@ -150,5 +163,60 @@ void main() {
     );
     // Shown in the first frame: the profile is already loaded.
     expect(find.text('page body'), findsOneWidget);
+  });
+
+  // The operator's "skeleton until I refresh": the profile read failed (a
+  // stalled connection reports the client offline) and the page showed the
+  // skeleton for ever.
+  testWidgets('a profile that cannot be read offers Retry, and Retry loads', (
+    tester,
+  ) async {
+    final denying = FakeFirebaseFirestore(
+      securityRules: _nothingReadable,
+      authObject: mockAuth.authForFakeFirestore,
+    );
+    final reachable = FakeFirebaseFirestore(
+      authObject: mockAuth.authForFakeFirestore,
+    );
+    await reachable.collection('users').doc('admin-1').set({
+      'role': 'admin',
+      'name': 'Admin',
+    });
+    overrideFirestoreForTesting(denying);
+    await mockAuth.signInWithEmailAndPassword(
+      email: 'admin@example.com',
+      password: 'secret',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        onGenerateInitialRoutes: (_) => [
+          MaterialPageRoute<void>(
+            settings: RouteSettings(name: Routes.teachers.slug),
+            builder: (_) => const ProtectedPage(
+              redirectOnIncorrectRole: Routes.dashboard,
+              child: Text('page body'),
+            ),
+          ),
+        ],
+        onGenerateRoute: (settings) => MaterialPageRoute<void>(
+          settings: settings,
+          builder: (_) => Text('redirected to ${settings.name}'),
+        ),
+      ),
+    );
+    await settle(tester);
+
+    expect(find.byType(AxisContentSkeleton), findsNothing);
+    expect(find.text('Your account could not be loaded.'), findsOneWidget);
+    expect(find.text('page body'), findsNothing);
+
+    // The connection comes back.
+    overrideFirestoreForTesting(reachable);
+    await tester.tap(find.byKey(const ValueKey('load-error-retry')));
+    await settle(tester);
+
+    expect(find.text('page body'), findsOneWidget);
+    expect(find.byKey(const ValueKey('load-error')), findsNothing);
   });
 }

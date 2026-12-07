@@ -44,18 +44,19 @@ class TeacherDetailsData {
     final (teacherJson, everAssigned) = await (
       cachedTeacher != null
           ? Future<JSON?>.value(cachedTeacher)
-          : firestore
-                .collection('users')
-                .doc(teacherId)
-                .get()
-                .then((doc) => doc.data()),
+          : firestoreRead(
+              () =>
+                  firestore.collection('users').doc(teacherId).get(serverRead),
+            ).then((doc) => doc.data()),
       cachedAssignments != null
           ? Future<Set<String>>.value({
               for (final MapEntry(key: classId, value: history)
                   in cachedAssignments.entries)
                 if (history.any((a) => a.teacherId == teacherId)) classId,
             })
-          : classRosterRepository.classIdsEverAssignedTo(teacherId),
+          : firestoreRead(
+              () => classRosterRepository.classIdsEverAssignedTo(teacherId),
+            ),
     ).wait;
     if (teacherJson == null) {
       throw StateError('Teacher $teacherId does not exist.');
@@ -75,7 +76,9 @@ class TeacherDetailsData {
           ? Future<Map<String, List<ClassTeacherAssignment>>>.value({
               for (final id in classIds) id: ?cachedAssignments[id],
             })
-          : classRosterRepository.assignmentsForClasses(classIds),
+          : firestoreRead(
+              () => classRosterRepository.assignmentsForClasses(classIds),
+            ),
     ).wait;
     final classes = <String, ClassData>{
       for (final id in classIds) id: ?cachedClasses?[id],
@@ -253,10 +256,12 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
             _initRange(data);
             child = _buildLoaded(data);
           } else if (snapshot.hasError) {
-            child = Center(
-              child: Text(
-                'This teacher could not be loaded: ${snapshot.error}',
-                style: body2,
+            child = Align(
+              alignment: Alignment.topLeft,
+              child: AxisLoadError(
+                message: 'This teacher could not be loaded.',
+                error: snapshot.error,
+                onRetry: _reload,
               ),
             );
           } else {
