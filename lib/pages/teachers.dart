@@ -1,5 +1,7 @@
 part of axis_dashboard;
 
+/// Every teacher's sessions in a table: a frozen name column, totals, then
+/// one column per month. A teacher's name opens [TeacherDetailsPage].
 class TeachersPage extends StatefulWidget {
   const TeachersPage({super.key});
 
@@ -7,190 +9,208 @@ class TeachersPage extends StatefulWidget {
   State<StatefulWidget> createState() => TeachersPageState();
 }
 
+typedef _TeachersData = ({
+  GlobalState globalState,
+  Map<String, JSON> staff,
+  Map<String, ClassData> classes,
+  Map<String, List<ClassTeacherAssignment>> assignmentsByClass,
+});
+
 class TeachersPageState extends State<TeachersPage> {
-  bool hasLoaded = false;
-  late List<TermData> termsData;
-  late List<QueryDocumentSnapshot<JSON>> teachersData;
-  final GenericCache<DocumentSnapshot<JSON>> classesCache = GenericCache(
-    (classId) async => await firestore.collection('classes').doc(classId).get(),
-  );
-  late GlobalState globalState;
-  late Map<String, List<ClassTeacherAssignment>> assignmentsByClass;
+  _TeachersData? _data;
+  Object? _error;
+  int? currentTermIndex;
+  final TextEditingController _search = TextEditingController();
+  String _query = '';
 
-  late int currentTermIndex;
+  /// The overview for the data and term it was built for, so a rebuild
+  /// (typing in the search) does not recount every class.
+  ({_TeachersData data, int term, ({List<TeacherOverviewRow> rows, List<MonthKey> months}) overview})?
+  _overview;
 
-  Future<void> loadData() async {
-    if (hasLoaded) return;
-    globalState = GlobalState.fromJson(
-      (await firestore.collection('global').doc('state').get()).data()!,
-    );
-    teachersData =
-        (await (firestore
-                    .collection('users')
-                    .where(
-                      'role',
-                      whereIn: const ['teacher', 'admin'],
-                    ))
-                .get())
-            .docs;
-    await classesCache.initAll(collection: firestore.collection('classes'));
-    assignmentsByClass = await classRosterRepository.assignmentsByClass();
-    termsData = globalState.terms;
-    currentTermIndex = monthKeyToTermIndex(
-      globalState,
-      DateTime.now().toTimestampStringShort(),
-    );
-    hasLoaded = true;
+  @override
+  void initState() {
+    super.initState();
+    // Show what earlier pages already loaded, then refresh behind it.
+    // Counts change as attendance is taken, so always reload.
+    final cached = _fromCache();
+    if (cached != null) _setData(cached);
+    _load(force: true);
   }
 
-  ({int month, int term, int allTime, int classes}) statsFor(
-    QueryDocumentSnapshot<JSON> tDoc,
-  ) {
-    final teacherDataJson = tDoc.data();
-    final classes = {
-      for (final entry in classesCache.registry.entries)
-        if (entry.value.data() != null)
-          entry.key: ClassData.fromJson(entry.value.data()!),
-    };
-    final sessionKeysByClass = teacherSessionKeysByClass(
-      teacherId: tDoc.id,
-      currentClassIds: TeacherData.fromJson(teacherDataJson).classIds.toSet(),
-      classes: classes,
-      assignmentsByClass: assignmentsByClass,
-    );
-    final totals = teacherSessionTotals(
-      sessionKeysByClass: sessionKeysByClass,
-      classes: classes,
-      globalState: globalState,
-      termIndex: currentTermIndex,
-      priorSessionCount:
-          (teacherDataJson['priorSessionCount'] as num?)?.toInt() ?? 0,
-    );
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  _TeachersData? _fromCache() {
+    final gs = dashboardCache.globalState.peek;
+    final staff = dashboardCache.staff.peek;
+    final classes = dashboardCache.classes.peek;
+    final assignments = dashboardCache.assignmentsByClass.peek;
+    if (gs == null || staff == null || classes == null || assignments == null) {
+      return null;
+    }
     return (
-      month: totals.month,
-      term: totals.term,
-      allTime: totals.allTime,
-      classes: TeacherData.fromJson(teacherDataJson).classIds.length,
+      globalState: gs,
+      staff: staff,
+      classes: classes,
+      assignmentsByClass: assignments,
+    );
+  }
+
+  Future<void> _load({bool force = false}) async {
+    try {
+      final results = await Future.wait<Object>([
+        dashboardCache.globalState.get(force: force),
+        dashboardCache.staff.get(force: force),
+        dashboardCache.classes.get(force: force),
+        dashboardCache.assignmentsByClass.get(force: force),
+      ]);
+      if (!mounted) return;
+      setState(
+        () => _setData((
+          globalState: results[0] as GlobalState,
+          staff: results[1] as Map<String, JSON>,
+          classes: results[2] as Map<String, ClassData>,
+          assignmentsByClass:
+              results[3] as Map<String, List<ClassTeacherAssignment>>,
+        )),
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Teachers failed to load: $error\n$stackTrace');
+      if (mounted && _data == null) setState(() => _error = error);
+    }
+  }
+
+  void _setData(_TeachersData data) {
+    _data = data;
+    currentTermIndex ??= monthKeyToTermIndex(
+      data.globalState,
+      DateTime.now().toTimestampStringShort(),
+    );
+  }
+
+  ({List<TeacherOverviewRow> rows, List<MonthKey> months}) _overviewFor(
+    _TeachersData data,
+    int term,
+  ) {
+    final cached = _overview;
+    if (cached != null && identical(cached.data, data) && cached.term == term) {
+      return cached.overview;
+    }
+    final overview = buildTeacherOverview(
+      staff: data.staff,
+      classes: data.classes,
+      assignmentsByClass: data.assignmentsByClass,
+      globalState: data.globalState,
+      termIndex: term,
+    );
+    _overview = (data: data, term: term, overview: overview);
+    return overview;
+  }
+
+  void _openTeacher(TeacherOverviewRow row) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        settings: RouteSettings(name: '${Routes.teachers.slug}/${row.teacherId}'),
+        builder: (_) => TeacherDetailsPage(
+          teacherId: row.teacherId,
+          initialTermIndex: currentTermIndex,
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilderTemplate(
-      future: () async {
-        await loadData();
-        return 1;
-      }(),
-      builder: (context, _) {
-        final List<(String, int)> termEntries = [];
-        for (int i = 0; i < termsData.length; i++) {
-          termEntries.add((termsData[i].termName, i));
-        }
-        return Navbar(
-          pageTitle: 'Teachers',
-          actions: [
-            AxisDropdownButton<int>(
-              width: 140,
-              entries: termEntries,
-              initialSelection: currentTermIndex,
-              onSelected: (newData) => setState(() {
-                if (newData != null) currentTermIndex = newData;
-              }),
-            ),
-          ],
-          body: (context) => Center(
-            child: SingleChildScrollView(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    const SizedBox(height: 40),
-                    if (currentTermIndex >= termsData.length)
-                      Text(
-                        'No term reports to show for this term.',
-                        style: body2,
-                      ),
-                    if (currentTermIndex < termsData.length)
-                      for (final tDoc in teachersData) ...[
-                        Builder(
-                          key: ValueKey(
-                            'teacher-card-${tDoc.id}-$currentTermIndex',
-                          ),
-                          builder: (context) {
-                            final stats = statsFor(tDoc);
-                            return AxisCard(
-                              header: TeacherData.fromJson(tDoc.data()).name,
-                              width: 600,
-                              height: null,
-                              child: Padding(
-                                padding: const EdgeInsets.all(40),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      'Sessions this month: ${stats.month}',
-                                      style: heading3,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      'Sessions in ${termsData[currentTermIndex].termName}: ${stats.term}',
-                                      style: heading3,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      'Sessions all-time: ${stats.allTime}',
-                                      style: heading3,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      'No. of classes taught: ${stats.classes}',
-                                      style: heading3,
-                                    ),
-                                    const SizedBox(height: 30),
-                                    AxisButton.text(
-                                      label: 'Show Term Report',
-                                      onPressed: () async {
-                                        await showDialog(
-                                          context: context,
-                                          builder: (_) => Center(
-                                            child: SizedBox(
-                                              width:
-                                                  MediaQuery.of(
-                                                    context,
-                                                  ).size.width *
-                                                  0.8,
-                                              height:
-                                                  MediaQuery.of(
-                                                    context,
-                                                  ).size.height *
-                                                  0.8,
-                                              child: Material(
-                                                color: AxisColors.blackPurple50,
-                                                child: TermReportWidget(
-                                                  teacherId: tDoc.id,
-                                                  termIndex: currentTermIndex,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        const SizedBox(height: 30),
-                      ],
-                  ],
-                ),
-              ),
-            ),
+    final data = _data;
+    final terms = data?.globalState.terms ?? const <TermData>[];
+    return Navbar(
+      pageTitle: 'Teachers',
+      actions: [
+        if (data != null && terms.isNotEmpty)
+          AxisDropdownButton<int>(
+            key: const ValueKey('teachers-term'),
+            width: 140,
+            entries: [
+              for (var i = 0; i < terms.length; i++) (terms[i].termName, i),
+            ],
+            initialSelection: currentTermIndex,
+            onSelected: (value) {
+              if (value != null) setState(() => currentTermIndex = value);
+            },
           ),
-        );
+        IconButton(
+          tooltip: 'Reload',
+          icon: const Icon(Icons.refresh),
+          onPressed: () => _load(force: true),
+        ),
+      ],
+      body: (context) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 250),
+          child: switch ((data, _error)) {
+            (null, final Object error) => Center(
+              key: const ValueKey('teachers-error'),
+              child: Text('Teachers could not be loaded: $error', style: body2),
+            ),
+            (null, _) => const AxisTableSkeleton(columns: 8),
+            (final _TeachersData data, _) => _buildTable(data),
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTable(_TeachersData data) {
+    if (data.globalState.terms.isEmpty) {
+      return Center(child: Text('No terms have been set up.', style: body2));
+    }
+    final term = currentTermIndex!.clamp(0, data.globalState.terms.length - 1);
+    final overview = _overviewFor(data, term);
+    final query = _query.trim().toLowerCase();
+    final rows = [
+      for (final row in overview.rows)
+        if (query.isEmpty || row.name.toLowerCase().contains(query)) row,
+    ];
+    // Newest month first after the totals, so this month needs no scrolling.
+    final months = overview.months.reversed.toList();
+    final termName = data.globalState.terms[term].termName;
+    return AxisDataTable(
+      key: const ValueKey('teachers-table'),
+      tableKey: 'teachers',
+      columns: [
+        const AxisTableColumn('Teacher Name', width: 240),
+        const AxisTableColumn('Classes Taught', width: 130, numeric: true),
+        const AxisTableColumn('Sessions All-Time', width: 150, numeric: true),
+        AxisTableColumn('Sessions $termName', width: 160, numeric: true),
+        for (final month in months)
+          AxisTableColumn(month.label, width: 110, numeric: true),
+      ],
+      rowCount: rows.length,
+      rowKey: (index) => rows[index].teacherId,
+      searchController: _search,
+      searchHint: 'Search teachers',
+      onSearchChanged: (value) => setState(() => _query = value),
+      emptyMessage: _query.isEmpty
+          ? 'No teachers found.'
+          : 'No teachers match the search.',
+      cellBuilder: (context, index, column) {
+        final row = rows[index];
+        return switch (column) {
+          0 => AxisLinkText(
+            key: ValueKey('teacher-link-${row.teacherId}'),
+            text: row.name,
+            onTap: () => _openTeacher(row),
+          ),
+          1 => Text('${row.classesTaught}', style: body2),
+          2 => Text('${row.allTime}', style: body2),
+          3 => Text('${row.term}', style: body2),
+          _ => Text('${row.byMonth[months[column - 4]] ?? 0}', style: body2),
+        };
       },
     );
   }

@@ -4,6 +4,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:archive/archive.dart';
 
 import 'package:arm_tooling/arm_tooling.dart';
 import 'package:axis_invoice_document/axis_invoice_document.dart' as doc;
@@ -23,6 +27,8 @@ import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, rootBundle;
 import 'package:flutter_neumorphic_plus/flutter_neumorphic.dart';
 import 'package:http/http.dart' as http;
+import 'package:pdf/pdf.dart' as pdf;
+import 'package:pdf/widgets.dart' as pw;
 import 'options.dart';
 import 'utils/financial_chart_scale.dart';
 
@@ -30,6 +36,7 @@ part './pages/dashboard.dart';
 part './pages/syllabus.dart';
 part './pages/students.dart';
 part './pages/teachers.dart';
+part './pages/teacher_details.dart';
 part './pages/login.dart';
 part './pages/invoicing.dart';
 part './pages/invoice_mail_tracking.dart';
@@ -56,6 +63,8 @@ part './components/invoice_dashboard_table.dart';
 part './components/invoice_send_confirmation_dialog.dart';
 part './operations/invoice_mail_jobs.dart';
 part './components/term_report_widget.dart';
+part './components/axis_data_table.dart';
+part './components/skeleton.dart';
 
 part './design_system/colors.dart';
 part './design_system/text_styles.dart';
@@ -91,8 +100,11 @@ part './operations/withdraw_class.dart';
 part './operations/load_user.dart';
 part './operations/invoice_dispatch.dart';
 part './operations/teacher_pay.dart';
+part './operations/teacher_reports.dart';
+part './operations/attendance_sheet_export.dart';
 
 part './data/repositories/class_roster_repository.dart';
+part './data/dashboard_cache.dart';
 
 part './utils/utils.dart';
 

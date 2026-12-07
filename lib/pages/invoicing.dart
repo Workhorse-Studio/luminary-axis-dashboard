@@ -612,6 +612,10 @@ class InvoicingPageState extends State<InvoicingPage> {
   Widget generateTabView(String viewType) {
     return FutureBuilderTemplate(
       future: _tabFuture(viewType),
+      loading: (_) => const Padding(
+        padding: EdgeInsets.only(top: 12),
+        child: AxisTableSkeleton(),
+      ),
       builder: (context, _) {
         if (viewType == 'student') {
           return _buildStudentInvoiceTable();
@@ -1163,20 +1167,24 @@ class InvoicingPageState extends State<InvoicingPage> {
   }
 
   Future<Map<String, DocumentSnapshot<JSON>>> _loadStudentTab() async {
-    globalState = GlobalState.fromJson(
-      (await firestore.collection('global').doc('state').get()).data()!,
-    );
-    await studentCache.initAll(
-      query: firestore.collection('users').where('role', isEqualTo: 'student'),
-    );
-    await classesCache.initAll(collection: firestore.collection('classes'));
-    await studentInvoicesCache.initAll(
-      query: firestore
-          .collection('global')
-          .doc('archives')
-          .collection('invoices')
-          .where('invoiceType', isEqualTo: 'student'),
-    );
+    // Independent reads, so they run side by side.
+    final (state, _, _, _) = await (
+      firestore.collection('global').doc('state').get(),
+      studentCache.initAll(
+        query: firestore
+            .collection('users')
+            .where('role', isEqualTo: 'student'),
+      ),
+      classesCache.initAll(collection: firestore.collection('classes')),
+      studentInvoicesCache.initAll(
+        query: firestore
+            .collection('global')
+            .doc('archives')
+            .collection('invoices')
+            .where('invoiceType', isEqualTo: 'student'),
+      ),
+    ).wait;
+    globalState = GlobalState.fromJson(state.data()!);
     await studentAttendanceStore.loadExistingInvoices(
       globalState: globalState!,
       studentCache: studentCache,
@@ -1187,20 +1195,22 @@ class InvoicingPageState extends State<InvoicingPage> {
   }
 
   Future<Map<String, DocumentSnapshot<JSON>>> _loadTeacherTab() async {
-    await classesCache.initAll(collection: firestore.collection('classes'));
-    await teachersCache.initAll(
-      query: firestore
-          .collection('users')
-          .where('role', whereIn: const ['teacher', 'admin']),
-      force: true,
-    );
-    await teachersInvoiceCache.initAll(
-      query: firestore
-          .collection('global')
-          .doc('archives')
-          .collection('invoices')
-          .where('invoiceType', isEqualTo: 'teacher'),
-    );
+    await Future.wait([
+      classesCache.initAll(collection: firestore.collection('classes')),
+      teachersCache.initAll(
+        query: firestore
+            .collection('users')
+            .where('role', whereIn: const ['teacher', 'admin']),
+        force: true,
+      ),
+      teachersInvoiceCache.initAll(
+        query: firestore
+            .collection('global')
+            .doc('archives')
+            .collection('invoices')
+            .where('invoiceType', isEqualTo: 'teacher'),
+      ),
+    ]);
     return teachersCache.registry;
   }
 

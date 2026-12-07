@@ -5,10 +5,14 @@ class FutureBuilderTemplate<T> extends StatelessWidget {
   final Widget Function(BuildContext, AsyncSnapshot<T>) builder;
   final String Function(Object?)? errorMsg;
 
+  /// Shown while loading; a pulsing skeleton by default.
+  final WidgetBuilder? loading;
+
   FutureBuilderTemplate({
     required this.future,
     required this.builder,
     this.errorMsg,
+    this.loading,
     super.key,
   });
 
@@ -17,16 +21,15 @@ class FutureBuilderTemplate<T> extends StatelessWidget {
     return FutureBuilder(
       future: future,
       builder: (ctx, snapshot) {
+        // A new future keeps showing the previous data until it completes.
         if (snapshot.hasData) {
           return builder(ctx, snapshot);
         } else if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(
-            child: SizedBox(
-              width: 60,
-              height: 60,
-              child: CircularProgressIndicator(),
-            ),
-          );
+          return loading?.call(ctx) ??
+              const Align(
+                alignment: Alignment.topLeft,
+                child: AxisContentSkeleton(),
+              );
         } else {
           print(errorMsg?.call(snapshot.error) ?? 'An error occurred.');
           print(snapshot.error);

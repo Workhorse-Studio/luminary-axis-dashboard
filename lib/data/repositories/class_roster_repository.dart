@@ -315,6 +315,38 @@ class ClassRosterRepository {
     return result;
   }
 
+  /// The assignment history of [classIds] only, by class.
+  Future<Map<String, List<ClassTeacherAssignment>>> assignmentsForClasses(
+    Iterable<String> classIds,
+  ) async {
+    final snapshots = await Future.wait([
+      for (final batch in whereInBatches(classIds))
+        _teacherAssignments.where('classId', whereIn: batch).get(),
+    ]);
+    final result = <String, List<ClassTeacherAssignment>>{};
+    for (final snapshot in snapshots) {
+      for (final document in snapshot.docs) {
+        final assignment = ClassTeacherAssignment.fromJson(document.data());
+        result
+            .putIfAbsent(assignment.classId, () => <ClassTeacherAssignment>[])
+            .add(assignment);
+      }
+    }
+    return result;
+  }
+
+  /// Every class [teacherId] has been assigned, now or before.
+  Future<Set<String>> classIdsEverAssignedTo(String teacherId) async {
+    final snapshot = await _teacherAssignments
+        .where('teacherId', isEqualTo: teacherId)
+        .get();
+    return <String>{
+      for (final document in snapshot.docs)
+        if (document.data()['classId'] is String)
+          document.data()['classId'] as String,
+    };
+  }
+
   /// Takes [classIds] off every other staff member before [teacherId] is
   /// given them, so each class has one teacher and the move is dated in the
   /// assignment history. Returns the IDs of the teachers who lost a class.

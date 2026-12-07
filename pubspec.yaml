@@ -41,6 +41,7 @@ dependencies:
   firebase_ui_auth: ^3.0.1
   flutter_neumorphic_plus: ^3.5.0
   pdf: ^3.11.3
+  archive: ^4.0.9
   axis_invoice_document:
     path: ../packages/axis_invoice_document
   data_table_2: ^2.7.2

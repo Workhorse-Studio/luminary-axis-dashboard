@@ -88,13 +88,15 @@ class TermDetailsPageState extends State<TermDetailsPage> {
           globalState!,
           DateTime.now().toTimestampStringShort(),
         ).clamp(0, globalState!.terms.length - 1);
-        await allocationsCache.initAll(collection: allocsColl);
-        await classesCache.initAll(collection: firestore.collection('classes'));
-        await studentsCache.initAll(
-          query: firestore
-              .collection('users')
-              .where('role', isEqualTo: 'student'),
-        );
+        await Future.wait([
+          allocationsCache.initAll(collection: allocsColl),
+          classesCache.initAll(collection: firestore.collection('classes')),
+          studentsCache.initAll(
+            query: firestore
+                .collection('users')
+                .where('role', isEqualTo: 'student'),
+          ),
+        ]);
         termNameController.text = globalState!.terms[currentTabIndex].termName;
         setState(() {});
         return globalState;

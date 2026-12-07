@@ -14,8 +14,10 @@ FirebaseFirestore get firestore =>
 /// a developer's emulator by accident.
 void overrideFirestoreForTesting(FirebaseFirestore instance) {
   _firestoreOverride = instance;
+  dashboardCache.resetAll();
 }
 
 void resetFirestoreOverride() {
   _firestoreOverride = null;
+  dashboardCache.resetAll();
 }

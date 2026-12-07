@@ -38,26 +38,27 @@ class DashboardPageState extends State<DashboardPage> {
           'admin' => FutureBuilderTemplate(
             future: () async {
               if (!hasLoaded) {
-                name =
-                    (await firestore
-                            .collection('users')
-                            .doc(auth.currentUser!.uid)
-                            .get())
-                        .data()!['name'];
-
-                await classesCache.initAll(
-                  collection: firestore.collection('classes'),
-                );
-                await teachersCache.initAll(
-                  query: firestore
+                // Independent reads, so they run side by side.
+                final (profile, _, _, _) = await (
+                  firestore
                       .collection('users')
-                      .where('role', whereIn: const ['teacher', 'admin']),
-                );
-                await studentsCache.initAll(
-                  query: firestore
-                      .collection('users')
-                      .where('role', isEqualTo: 'student'),
-                );
+                      .doc(auth.currentUser!.uid)
+                      .get(),
+                  classesCache.initAll(
+                    collection: firestore.collection('classes'),
+                  ),
+                  teachersCache.initAll(
+                    query: firestore
+                        .collection('users')
+                        .where('role', whereIn: const ['teacher', 'admin']),
+                  ),
+                  studentsCache.initAll(
+                    query: firestore
+                        .collection('users')
+                        .where('role', isEqualTo: 'student'),
+                  ),
+                ).wait;
+                name = profile.data()!['name'];
                 hasLoaded = true;
               }
               return name;

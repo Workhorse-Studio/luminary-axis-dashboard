@@ -441,11 +441,7 @@ Map<String, List<String>> teacherSessionKeysByClass({
     for (final key in keys) {
       final day = attendanceKeyToDateTime(key);
       if (day.isAfter(today)) continue;
-      final present = day.isBefore(teacherPayByLessonStartMonth)
-          ? (attendance[key]?.values ?? const <AttendanceType>[])
-                .where((status) => status.isPresent)
-                .length
-          : attendance[key]?.length ?? 0;
+      final present = teacherLessonSessions(key, attendance[key]);
       if (day.year == today.year && day.month == today.month) month += present;
       if (monthKeyToTermIndex(globalState, key) == termIndex) term += present;
       allTime += present;
