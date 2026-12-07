@@ -27,6 +27,48 @@ class DashboardPageState extends State<DashboardPage> {
   /// { studentId : { classId: teacherId } }
   final Map<String, Map<String, String?>> assignedTeachers = {};
 
+  Future<String>? _adminLoad;
+  Future<TermData>? _termLoad;
+  Future<
+    ({
+      List<QueryDocumentSnapshot<JSON>> pending,
+      List<QueryDocumentSnapshot<JSON>> templates,
+    })
+  >?
+  _pendingLoad;
+
+  /// This page's own updates (an onboarding, a filter, a saved teacher) read
+  /// pending onboarding again, as they always have; rebuilds from outside
+  /// (the navbar, the route) reuse what was read. A failed load is retried.
+  @override
+  void setState(VoidCallback fn) {
+    _pendingLoad = null;
+    _termLoad = null;
+    super.setState(fn);
+  }
+
+  /// Hands the staff and classes just read to the Teachers page, which shows
+  /// them at once while it reloads.
+  void _shareWithOtherPages() {
+    try {
+      _primeSharedCache();
+    } catch (error) {
+      debugPrint('Dashboard data not shared: $error');
+    }
+  }
+
+  void _primeSharedCache() {
+    dashboardCache.staff.prime(<String, JSON>{
+      for (final entry in teachersCache.registry.entries)
+        if (entry.value.data() case final JSON data) entry.key: data,
+    });
+    dashboardCache.classes.prime(<String, ClassData>{
+      for (final entry in classesCache.registry.entries)
+        if (entry.value.data() case final JSON data)
+          entry.key: ClassData.fromJson(data),
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Navbar(
@@ -36,30 +78,36 @@ class DashboardPageState extends State<DashboardPage> {
         child: switch (role) {
           'teacher' => const TeacherSessionsView(),
           'admin' => FutureBuilderTemplate(
-            future: () async {
+            // Kept across rebuilds: the navbar rebuilds this page as auth and
+            // the route settle, and each new future read everything again.
+            future: _adminLoad ??= () async {
               if (!hasLoaded) {
-                // Independent reads, so they run side by side.
-                final (profile, _, _, _) = await (
-                  firestore
-                      .collection('users')
-                      .doc(auth.currentUser!.uid)
-                      .get(),
-                  classesCache.initAll(
-                    collection: firestore.collection('classes'),
-                  ),
-                  teachersCache.initAll(
-                    query: firestore
-                        .collection('users')
-                        .where('role', whereIn: const ['teacher', 'admin']),
-                  ),
-                  studentsCache.initAll(
-                    query: firestore
-                        .collection('users')
-                        .where('role', isEqualTo: 'student'),
-                  ),
-                ).wait;
-                name = profile.data()!['name'];
-                hasLoaded = true;
+                try {
+                  // Independent reads, so they run side by side. The profile
+                  // was loaded on sign-in, so it is not read again.
+                  final (profile, _, _, _) = await (
+                    loadUser(),
+                    classesCache.initAll(
+                      collection: firestore.collection('classes'),
+                    ),
+                    teachersCache.initAll(
+                      query: firestore
+                          .collection('users')
+                          .where('role', whereIn: const ['teacher', 'admin']),
+                    ),
+                    studentsCache.initAll(
+                      query: firestore
+                          .collection('users')
+                          .where('role', isEqualTo: 'student'),
+                    ),
+                  ).wait;
+                  name = profile!['name'] as String;
+                  hasLoaded = true;
+                } catch (_) {
+                  _adminLoad = null; // Retried on the next rebuild.
+                  rethrow;
+                }
+                _shareWithOtherPages();
               }
               return name;
             }(),
@@ -82,7 +130,7 @@ class DashboardPageState extends State<DashboardPage> {
                     const SizedBox(height: 30),
                     if (isAdmin)
                       FutureBuilderTemplate(
-                        future: () async {
+                        future: _termLoad ??= () async {
                           final gs = (globalState == null)
                               ? globalState = GlobalState.fromJson(
                                   (await firestore
@@ -111,7 +159,7 @@ class DashboardPageState extends State<DashboardPage> {
                       Text('Pending Onboarding', style: heading1),
                       const SizedBox(height: 10),
                       FutureBuilderTemplate(
-                        future: () async {
+                        future: _pendingLoad ??= () async {
                           final results = await Future.wait([
                             firestore
                                 .collection('global')

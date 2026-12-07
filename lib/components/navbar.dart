@@ -169,6 +169,8 @@ class NavbarState extends State<Navbar> {
 Future<void> signOutAndReturnToLogin(BuildContext context) async {
   final navigator = Navigator.of(context);
   await auth.signOut();
+  forgetUserProfile();
+  dashboardCache.resetAll();
   role = '';
   isAdmin = false;
   navigator.pushNamedAndRemoveUntil(Routes.login.slug, (_) => false);

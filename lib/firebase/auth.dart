@@ -18,10 +18,12 @@ Future<void> connectDebugAuthEmulator() async {
 
 void overrideAuthForTesting(FirebaseAuth instance) {
   _authOverride = instance;
+  forgetUserProfile();
 }
 
 void resetAuthOverride() {
   _authOverride = null;
+  forgetUserProfile();
 }
 
 Future<bool> isUserAdmin() async {

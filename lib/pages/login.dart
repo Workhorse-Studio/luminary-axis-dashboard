@@ -138,7 +138,8 @@ class LoginPage extends StatelessWidget {
 }
 
 Future<void> _openDashboardOrRejectAccount(BuildContext context) async {
-  final userData = await loadUser();
+  // A new sign-in: read the profile afresh rather than any kept one.
+  final userData = await loadUser(refresh: true);
   if (userData != null && context.mounted) {
     final router = Navigator.of(context);
     // Go back to the page that sent the user here. Signing out can leave

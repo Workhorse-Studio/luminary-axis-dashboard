@@ -12,6 +12,7 @@ class CachedValue<T> {
   T? _value;
   DateTime? _loadedAt;
   Future<T>? _inFlight;
+  int _generation = 0;
 
   /// The last loaded value, fresh or not.
   T? get peek => _value;
@@ -21,13 +22,30 @@ class CachedValue<T> {
 
   Future<T> get({bool force = false}) {
     if (!force && isFresh) return Future<T>.value(_value as T);
-    return _inFlight ??= _load()
+    final existing = _inFlight;
+    if (existing != null) return existing;
+    final generation = _generation;
+    late final Future<T> load;
+    load = _load()
         .then((value) {
-          _value = value;
-          _loadedAt = DateTime.now();
+          // After a reset (another database, a sign-out) the result is
+          // returned to its caller but not kept.
+          if (generation == _generation) {
+            _value = value;
+            _loadedAt = DateTime.now();
+          }
           return value;
         })
-        .whenComplete(() => _inFlight = null);
+        .whenComplete(() {
+          if (identical(_inFlight, load)) _inFlight = null;
+        });
+    return _inFlight = load;
+  }
+
+  /// Stores [value] as freshly loaded (another page read the same data).
+  void prime(T value) {
+    _value = value;
+    _loadedAt = DateTime.now();
   }
 
   /// Makes the next [get] load again; [peek] keeps the old value.
@@ -35,6 +53,7 @@ class CachedValue<T> {
 
   /// Forgets the value entirely (a different database, a sign-out).
   void reset() {
+    _generation++;
     _value = null;
     _loadedAt = null;
     _inFlight = null;
@@ -70,9 +89,10 @@ class DashboardCache {
     };
   });
 
-  final assignmentsByClass = CachedValue<Map<String, List<ClassTeacherAssignment>>>(
-    () => classRosterRepository.assignmentsByClass(),
-  );
+  final assignmentsByClass =
+      CachedValue<Map<String, List<ClassTeacherAssignment>>>(
+        () => classRosterRepository.assignmentsByClass(),
+      );
 
   final allocations = CachedValue<Map<String, TermAllocation>>(
     () => loadTermAllocations(),

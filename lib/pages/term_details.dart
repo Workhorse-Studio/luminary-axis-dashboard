@@ -12,6 +12,7 @@ typedef ClassAllocations = Map<String, int>;
 class TermDetailsPageState extends State<TermDetailsPage> {
   int currentTabIndex = 0;
   GlobalState? globalState;
+  Future<GlobalState?>? _initialLoad;
   bool sortASC = false, sortRSC = false;
   final CollectionReference<JSON> allocsColl = firestore
       .collection('global')
@@ -78,29 +79,39 @@ class TermDetailsPageState extends State<TermDetailsPage> {
     _visibleRowsGeneration++;
 
     return FutureBuilderTemplate(
-      future: () async {
-        if (globalState != null) return globalState;
-        globalState ??= GlobalState.fromJson(
-          (await firestore.collection('global').doc('state').get()).data()!,
-        );
-        // Open on the term running today rather than the oldest term.
-        currentTabIndex = monthKeyToTermIndex(
-          globalState!,
-          DateTime.now().toTimestampStringShort(),
-        ).clamp(0, globalState!.terms.length - 1);
-        await Future.wait([
-          allocationsCache.initAll(collection: allocsColl),
-          classesCache.initAll(collection: firestore.collection('classes')),
-          studentsCache.initAll(
-            query: firestore
-                .collection('users')
-                .where('role', isEqualTo: 'student'),
-          ),
-        ]);
-        termNameController.text = globalState!.terms[currentTabIndex].termName;
-        setState(() {});
-        return globalState;
-      }(),
+      // Kept across rebuilds. A rebuild while loading made a new future that
+      // returned at once (the term was read first), so the page drew empty
+      // tables until the first load finished.
+      future: _initialLoad ??=
+          () async {
+            if (globalState != null) return globalState;
+            globalState ??= GlobalState.fromJson(
+              (await firestore.collection('global').doc('state').get()).data()!,
+            );
+            // Open on the term running today rather than the oldest term.
+            currentTabIndex = monthKeyToTermIndex(
+              globalState!,
+              DateTime.now().toTimestampStringShort(),
+            ).clamp(0, globalState!.terms.length - 1);
+            await Future.wait([
+              allocationsCache.initAll(collection: allocsColl),
+              classesCache.initAll(collection: firestore.collection('classes')),
+              studentsCache.initAll(
+                query: firestore
+                    .collection('users')
+                    .where('role', isEqualTo: 'student'),
+              ),
+            ]);
+            termNameController.text =
+                globalState!.terms[currentTabIndex].termName;
+            setState(() {});
+            return globalState;
+          }().catchError((Object error) {
+            // Retried on the next rebuild, as before.
+            _initialLoad = null;
+            globalState = null;
+            throw error;
+          }),
 
       builder: (context, snapshot) => Navbar(
         pageTitle: 'Term Details',

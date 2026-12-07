@@ -15,9 +15,11 @@ FirebaseFirestore get firestore =>
 void overrideFirestoreForTesting(FirebaseFirestore instance) {
   _firestoreOverride = instance;
   dashboardCache.resetAll();
+  forgetUserProfile();
 }
 
 void resetFirestoreOverride() {
   _firestoreOverride = null;
   dashboardCache.resetAll();
+  forgetUserProfile();
 }
