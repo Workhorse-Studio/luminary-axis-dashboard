@@ -77,80 +77,90 @@ class AxisDataTable extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final search = searchController;
+    // The border is drawn over the table, and the table clipped to the
+    // rounded card: drawn underneath, a table filling the card's width hid
+    // the card's right edge.
     return DecoratedBox(
+      position: DecorationPosition.foreground,
       decoration: BoxDecoration(
         border: Border.all(
           color: AxisColors.blackPurple20.withValues(alpha: 0.45),
         ),
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Column(
-        children: [
-          if (toolbarControls.isNotEmpty || search != null) ...[
-            SizedBox(
-              height: 76,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 12,
-                ),
-                child: Row(
-                  key: ValueKey('$tableKey-toolbar'),
-                  children: [
-                    for (var i = 0; i < toolbarControls.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 12),
-                      toolbarControls[i],
-                    ],
-                    if (toolbarControls.isNotEmpty && search != null)
-                      const SizedBox(width: 24),
-                    if (search != null)
-                      SizedBox(
-                        width: 320,
-                        height: 44,
-                        child: ValueListenableBuilder<TextEditingValue>(
-                          valueListenable: search,
-                          builder: (context, value, _) => TextField(
-                            key: ValueKey('$tableKey-search'),
-                            controller: search,
-                            onChanged: onSearchChanged,
-                            style: body2,
-                            textInputAction: TextInputAction.search,
-                            decoration: axisInputDecoration(
-                              hintText: searchHint,
-                              prefixIcon: const Icon(Icons.search, size: 20),
-                              suffixIcon: value.text.isEmpty
-                                  ? null
-                                  : IconButton(
-                                      tooltip: 'Clear search',
-                                      onPressed: () {
-                                        search.clear();
-                                        onSearchChanged?.call('');
-                                      },
-                                      icon: const Icon(Icons.close, size: 20),
-                                    ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Column(
+          // Stretched, so the toolbar (and its search) starts at the table's
+          // left edge instead of sitting in the middle.
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (toolbarControls.isNotEmpty || search != null) ...[
+              SizedBox(
+                height: 76,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    key: ValueKey('$tableKey-toolbar'),
+                    children: [
+                      for (var i = 0; i < toolbarControls.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 12),
+                        toolbarControls[i],
+                      ],
+                      if (toolbarControls.isNotEmpty && search != null)
+                        const SizedBox(width: 24),
+                      if (search != null)
+                        SizedBox(
+                          width: 320,
+                          height: 44,
+                          child: ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: search,
+                            builder: (context, value, _) => TextField(
+                              key: ValueKey('$tableKey-search'),
+                              controller: search,
+                              onChanged: onSearchChanged,
+                              style: body2,
+                              textInputAction: TextInputAction.search,
+                              decoration: axisInputDecoration(
+                                hintText: searchHint,
+                                prefixIcon: const Icon(Icons.search, size: 20),
+                                suffixIcon: value.text.isEmpty
+                                    ? null
+                                    : IconButton(
+                                        tooltip: 'Clear search',
+                                        onPressed: () {
+                                          search.clear();
+                                          onSearchChanged?.call('');
+                                        },
+                                        icon: const Icon(Icons.close, size: 20),
+                                      ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-            Divider(
-              height: 1,
-              color: AxisColors.blackPurple20.withValues(alpha: 0.35),
+              Divider(
+                height: 1,
+                color: AxisColors.blackPurple20.withValues(alpha: 0.35),
+              ),
+            ],
+            Expanded(
+              child: rowCount == 0
+                  ? Center(child: Text(emptyMessage, style: body2))
+                  : LayoutBuilder(
+                      builder: (context, constraints) =>
+                          _buildTable(context, theme, constraints.maxWidth),
+                    ),
             ),
           ],
-          Expanded(
-            child: rowCount == 0
-                ? Center(child: Text(emptyMessage, style: body2))
-                : LayoutBuilder(
-                    builder: (context, constraints) =>
-                        _buildTable(context, theme, constraints.maxWidth),
-                  ),
-          ),
-        ],
+        ),
       ),
     );
   }

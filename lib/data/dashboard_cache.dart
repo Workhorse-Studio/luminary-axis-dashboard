@@ -17,6 +17,10 @@ class CachedValue<T> {
   /// The last loaded value, fresh or not.
   T? get peek => _value;
 
+  /// The value if it is still fresh, otherwise null. Lets a page use what
+  /// another page has just read without reading it again.
+  T? get fresh => isFresh ? _value : null;
+
   bool get isFresh =>
       _loadedAt != null && DateTime.now().difference(_loadedAt!) < maxAge;
 
@@ -89,6 +93,18 @@ class DashboardCache {
     };
   });
 
+  /// Every student's profile, by ID. The Dashboard primes it with the
+  /// students it reads; Teacher Details uses it when fresh.
+  final students = CachedValue<Map<String, JSON>>(() async {
+    final snapshot = await firestore
+        .collection('users')
+        .where('role', isEqualTo: 'student')
+        .get();
+    return <String, JSON>{
+      for (final document in snapshot.docs) document.id: document.data(),
+    };
+  });
+
   final assignmentsByClass =
       CachedValue<Map<String, List<ClassTeacherAssignment>>>(
         () => classRosterRepository.assignmentsByClass(),
@@ -102,6 +118,7 @@ class DashboardCache {
     globalState,
     classes,
     staff,
+    students,
     assignmentsByClass,
     allocations,
   ];

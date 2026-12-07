@@ -39,8 +39,18 @@ class AttendanceSheetExportInfo {
   }
 }
 
-String attendanceSheetDayLabel(DateTime day) =>
-    DateFormat('EEE d MMM yy').format(day);
+/// A day's column header, on screen and in every export: DD/MM ("07/12").
+String attendanceSheetDayLabel(DateTime day) => DateFormat('dd/MM').format(day);
+
+/// The width, in characters, of a day column in the xlsx: the longest
+/// header, plus room for the bold font and the cell's padding.
+double attendanceXlsxDayColumnWidth(AttendanceSheet sheet) {
+  var longest = 5;
+  for (final day in sheet.days) {
+    longest = max(longest, attendanceSheetDayLabel(day).length);
+  }
+  return longest + 4.0;
+}
 
 const List<AttendanceType> _legendOrder = [
   AttendanceType.presentPhysical,
@@ -198,7 +208,8 @@ Uint8List attendanceSheetToXlsx(
     ..write('<col min="3" max="3" width="10" customWidth="1"/>');
   if (sheet.days.isNotEmpty) {
     columns.write(
-      '<col min="4" max="${3 + sheet.days.length}" width="11" customWidth="1"/>',
+      '<col min="4" max="${3 + sheet.days.length}" '
+      'width="${attendanceXlsxDayColumnWidth(sheet)}" customWidth="1"/>',
     );
   }
   columns.write('</cols>');
@@ -260,6 +271,22 @@ Uint8List attendanceSheetToXlsx(
 
 // --- PDF --------------------------------------------------------------------
 
+const double _pdfCellPadding = 3;
+const double _pdfHeaderFontSize = 7;
+
+/// A day column's width in the PDF, in points: the widest DD/MM header in
+/// [boldFont], plus the cell's padding, and never under 34.
+double attendancePdfDayWidth(AttendanceSheet sheet, pw.Font boldFont) {
+  // Measured in a scratch document: the real one builds its own copy.
+  final font = boldFont.getFont(pw.Context(document: pdf.PdfDocument()));
+  var widest = 0.0;
+  for (final day in sheet.days) {
+    final metrics = font.stringMetrics(attendanceSheetDayLabel(day));
+    widest = max(widest, metrics.advanceWidth * _pdfHeaderFontSize);
+  }
+  return max(34.0, (widest + 2 * _pdfCellPadding + 4).ceilToDouble());
+}
+
 /// The sheet as a landscape PDF. Days that do not fit across a page carry on
 /// in another block of the table, each repeating the name, class and level.
 ///
@@ -273,7 +300,24 @@ Future<Uint8List> attendanceSheetToPdf(
   final load = loadAsset ?? rootBundle.load;
   final format = pdf.PdfPageFormat.a4.landscape;
   const margin = 24.0, nameWidth = 130.0, classWidth = 100.0;
-  const levelWidth = 44.0, dayWidth = 34.0;
+  const levelWidth = 44.0;
+  // The app's font, so names outside basic Latin print.
+  pw.ThemeData? theme;
+  pw.Font? boldFont;
+  try {
+    final fonts = await Future.wait([
+      load('assets/fonts/Urbanist/Urbanist-Regular.ttf'),
+      load('assets/fonts/Urbanist/Urbanist-Bold.ttf'),
+    ]).timeout(const Duration(seconds: 10));
+    boldFont = pw.Font.ttf(fonts[1]);
+    theme = pw.ThemeData.withFont(base: pw.Font.ttf(fonts[0]), bold: boldFont);
+  } catch (error) {
+    debugPrint('Attendance PDF falls back to the built-in font: $error');
+  }
+  final dayWidth = attendancePdfDayWidth(
+    sheet,
+    boldFont ?? pw.Font.helveticaBold(),
+  );
   final perBlock = max(
     1,
     ((format.width - 2 * margin - nameWidth - classWidth - levelWidth) /
@@ -286,32 +330,25 @@ Future<Uint8List> attendanceSheetToPdf(
   ];
   if (blocks.isEmpty) blocks.add(const <DateTime>[]);
 
-  // The app's font, so names outside basic Latin print.
-  pw.ThemeData? theme;
-  try {
-    final fonts = await Future.wait([
-      load('assets/fonts/Urbanist/Urbanist-Regular.ttf'),
-      load('assets/fonts/Urbanist/Urbanist-Bold.ttf'),
-    ]).timeout(const Duration(seconds: 10));
-    theme = pw.ThemeData.withFont(
-      base: pw.Font.ttf(fonts[0]),
-      bold: pw.Font.ttf(fonts[1]),
-    );
-  } catch (error) {
-    debugPrint('Attendance PDF falls back to the built-in font: $error');
-  }
   final text = pw.TextStyle(fontSize: 7);
-  final bold = pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold);
+  final bold = pw.TextStyle(
+    fontSize: _pdfHeaderFontSize,
+    fontWeight: pw.FontWeight.bold,
+  );
   pw.Widget cell(
     String value, {
     pw.TextStyle? style,
     int? color,
     bool center = false,
+    int maxLines = 2,
   }) => pw.Container(
     color: color == null ? null : pdf.PdfColor.fromInt(color),
-    padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+    padding: const pw.EdgeInsets.symmetric(
+      horizontal: _pdfCellPadding,
+      vertical: 3,
+    ),
     alignment: center ? pw.Alignment.center : pw.Alignment.centerLeft,
-    child: pw.Text(value, style: style ?? text, maxLines: 2),
+    child: pw.Text(value, style: style ?? text, maxLines: maxLines),
   );
 
   final document = pw.Document(title: info.title);
@@ -374,7 +411,7 @@ Future<Uint8List> attendanceSheetToPdf(
               1: const pw.FixedColumnWidth(classWidth),
               2: const pw.FixedColumnWidth(levelWidth),
               for (var i = 0; i < blocks[b].length; i++)
-                3 + i: const pw.FixedColumnWidth(dayWidth),
+                3 + i: pw.FixedColumnWidth(dayWidth),
             },
             children: [
               pw.TableRow(
@@ -388,9 +425,10 @@ Future<Uint8List> attendanceSheetToPdf(
                   cell('Level', style: bold),
                   for (final day in blocks[b])
                     cell(
-                      DateFormat('EEE\nd MMM').format(day),
+                      attendanceSheetDayLabel(day),
                       style: bold,
                       center: true,
+                      maxLines: 1,
                     ),
                 ],
               ),
@@ -423,6 +461,32 @@ Future<Uint8List> attendanceSheetToPdf(
 
 // --- Image ------------------------------------------------------------------
 
+/// The style of a day's header in the PNG.
+const TextStyle attendancePngHeaderStyle = TextStyle(
+  fontSize: 10,
+  fontFamily: 'Urbanist',
+  fontWeight: FontWeight.w700,
+);
+
+/// A day column's width in the PNG: the widest DD/MM header, plus 8 px of
+/// padding each side, and never under 48.
+double attendancePngDayWidth(AttendanceSheet sheet) {
+  var widest = 0.0;
+  for (final day in sheet.days) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: attendanceSheetDayLabel(day),
+        style: attendancePngHeaderStyle,
+      ),
+      textDirection: ui.TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    widest = max(widest, painter.width);
+    painter.dispose();
+  }
+  return max(48.0, (widest + 16).ceilToDouble());
+}
+
 /// The whole sheet (every row and day, not just what is scrolled into view)
 /// drawn as a PNG, light background as on paper.
 Future<Uint8List> attendanceSheetToPng(
@@ -432,7 +496,7 @@ Future<Uint8List> attendanceSheetToPng(
   const pad = 24.0, titleHeight = 56.0, headerHeight = 40.0;
   const rowHeight = 28.0, legendHeight = 40.0;
   const nameWidth = 220.0, classWidth = 170.0, levelWidth = 80.0;
-  const dayWidth = 64.0;
+  final dayWidth = attendancePngDayWidth(sheet);
   final tableWidth =
       nameWidth + classWidth + levelWidth + sheet.days.length * dayWidth;
   final width = max(tableWidth + 2 * pad, 640.0);
@@ -528,7 +592,7 @@ Future<Uint8List> attendanceSheetToPng(
   );
   for (var i = 0; i < sheet.days.length; i++) {
     label(
-      DateFormat('EEE\nd MMM').format(sheet.days[i]),
+      attendanceSheetDayLabel(sheet.days[i]),
       Rect.fromLTWH(firstDayLeft + i * dayWidth, top, dayWidth, headerHeight),
       size: 10,
       bold: true,

@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:math';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
@@ -17,7 +16,6 @@ import 'package:intl/intl.dart';
 import 'package:web/web.dart' as web;
 import 'package:data_table_2/data_table_2.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_ui_auth/firebase_ui_auth.dart' as auth_ui;
@@ -114,7 +112,7 @@ part './arm/arm.dart';
 part './arm/arm_server_intake_sink.dart';
 part './conduit/conduit.dart';
 
-late String role = '';
+String role = '';
 bool isAdmin = false;
 final StudentAttendanceStore studentAttendanceStore = StudentAttendanceStore();
 void main() async {
@@ -148,8 +146,7 @@ void main() async {
           );
         }
       } catch (e, st) {
-        print(e);
-        print(st);
+        debugPrint('$e\n$st');
         await armClient.captureException(
           error: e,
           stackTrace: st,
@@ -230,6 +227,80 @@ enum Routes {
   const Routes(this.slug, this.label, this.requiredRoles, this.icon);
 }
 
+/// The [Routes] entry a route name belongs to: its own (`/teachers`), or the
+/// one it sits under (`/teachers/<teacherId>` belongs to `/teachers`), so a
+/// sub-page needs the same role as its parent.
+Routes? routeForName(String? name) {
+  if (name == null) return null;
+  final path = Uri.tryParse(name)?.path ?? name;
+  for (final route in Routes.values) {
+    if (path == route.slug || path.startsWith('${route.slug}/')) return route;
+  }
+  return null;
+}
+
+/// The link to a teacher's details page, e.g. `/teachers/abc?term=2`. The
+/// term is the one the Teachers page was showing.
+String teacherDetailsPath(String teacherId, {int? termIndex}) => Uri(
+  path: '${Routes.teachers.slug}/${Uri.encodeComponent(teacherId)}',
+  queryParameters: termIndex == null ? null : {'term': '$termIndex'},
+).toString();
+
+/// Routes with a parameter in the path. A teacher's details page loads from
+/// the ID in its link alone, so a browser refresh or a shared link opens the
+/// same teacher (once signed in) instead of the dashboard.
+Route<void>? generateAppRoute(RouteSettings settings) {
+  final uri = Uri.tryParse(settings.name ?? '');
+  if (uri == null) return null;
+  final segments = uri.pathSegments;
+  if (segments.length == 2 &&
+      '/${segments[0]}' == Routes.teachers.slug &&
+      segments[1].isNotEmpty) {
+    return MaterialPageRoute<void>(
+      settings: settings,
+      builder: (_) => ProtectedPage(
+        redirectOnIncorrectRole: Routes.dashboard,
+        child: TeacherDetailsPage(
+          teacherId: segments[1],
+          initialTermIndex: int.tryParse(uri.queryParameters['term'] ?? ''),
+        ),
+      ),
+    );
+  }
+  return null;
+}
+
+/// The app's fixed routes, by name.
+Map<String, WidgetBuilder> appRoutes() => {
+  if (kDebugMode) Routes.dev.slug: (_) => const DevScreen(),
+  Routes.onboarding.slug: (_) => const OnboardingPage(),
+  Routes.dashboard.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.login,
+    child: const DashboardPage(),
+  ),
+  Routes.syllabus.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.dashboard,
+    child: SyllabusPage(),
+  ),
+  Routes.teachers.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.dashboard,
+    child: const TeachersPage(),
+  ),
+  Routes.invoicing.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.dashboard,
+    child: const InvoicingPage(),
+  ),
+  Routes.termDetails.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.dashboard,
+    child: const TermDetailsPage(),
+  ),
+  Routes.metrics.slug: (_) => ProtectedPage(
+    redirectOnIncorrectRole: Routes.dashboard,
+    child: const MetricsPage(),
+  ),
+  Routes.login.slug: (_) => LoginPage(),
+};
+
 /// A link to a page that has no route here (such as `/#/students`, which
 /// only opens from a student's row, or `/#/dev` in a release build) opens
 /// the dashboard instead of failing. The dashboard sends signed-out users
@@ -262,35 +333,8 @@ class AxisDashboardAppState extends State<AxisDashboardApp> {
           controller: armCaptureBoundaryController,
           child: child ?? const SizedBox.shrink(),
         ),
-        routes: {
-          if (kDebugMode) Routes.dev.slug: (_) => const DevScreen(),
-          Routes.onboarding.slug: (_) => const OnboardingPage(),
-          Routes.dashboard.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.login,
-            child: const DashboardPage(),
-          ),
-          Routes.syllabus.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.dashboard,
-            child: SyllabusPage(),
-          ),
-          Routes.teachers.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.dashboard,
-            child: const TeachersPage(),
-          ),
-          Routes.invoicing.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.dashboard,
-            child: const InvoicingPage(),
-          ),
-          Routes.termDetails.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.dashboard,
-            child: const TermDetailsPage(),
-          ),
-          Routes.metrics.slug: (_) => ProtectedPage(
-            redirectOnIncorrectRole: Routes.dashboard,
-            child: const MetricsPage(),
-          ),
-          Routes.login.slug: (_) => LoginPage(),
-        },
+        routes: appRoutes(),
+        onGenerateRoute: generateAppRoute,
         onUnknownRoute: unknownRouteFallback,
         theme: ThemeData(
           iconButtonTheme: IconButtonThemeData(

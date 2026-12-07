@@ -278,6 +278,40 @@ List<StudentSessionCountRow> buildStudentSessionCounts({
         if (_inRange(lessonKey, from, toExclusive)) ...marks.keys,
     };
     final studentIds = <String>{...classData.studentIds, ...recordedInRange};
+    // Each lesson's day and term, worked out once for the class instead of
+    // once per student (the same counts as [sessionsRemainingBefore] and
+    // [sessionsRemainingAfter]).
+    final hasTerms = globalState.terms.isNotEmpty && balances.isNotEmpty;
+    final lessons = hasTerms
+        ? [
+            for (final MapEntry(key: lessonKey, value: marks)
+                in classData.attendance.entries)
+              (
+                day: attendanceKeyToDateTime(lessonKey),
+                term: monthKeyToTermIndex(globalState, lessonKey),
+                marks: marks,
+              ),
+          ]
+        : const <
+            ({DateTime day, int term, Map<String, AttendanceType> marks})
+          >[];
+    final fromTerm = hasTerms
+        ? monthKeyToTermIndex(globalState, from.toTimestampStringShort())
+        : 0;
+    final lastTerm = hasTerms
+        ? monthKeyToTermIndex(globalState, lastDay.toTimestampStringShort())
+        : 0;
+    final dayAfterLast = DateTime(lastDay.year, lastDay.month, lastDay.day + 1);
+    int remaining(String studentId, int term, DateTime before) {
+      if (!hasTerms) return 0;
+      var used = 0;
+      for (final lesson in lessons) {
+        if (lesson.term != term || !lesson.day.isBefore(before)) continue;
+        if (lesson.marks[studentId]?.isPresent == true) used++;
+      }
+      return (balances[term][studentId]?.available ?? 0) - used;
+    }
+
     for (final studentId in studentIds) {
       final student = students[studentId];
       if (student == null) continue;
@@ -290,23 +324,12 @@ List<StudentSessionCountRow> buildStudentSessionCounts({
           classId: classId,
           className: classData.name,
           level: student.level,
-          initialCount: sessionsRemainingBefore(
-            balances: balances,
-            classData: classData,
-            globalState: globalState,
-            studentId: studentId,
-            day: from,
-          ),
-          finalCount: sessionsRemainingAfter(
-            balances: balances,
-            classData: classData,
-            globalState: globalState,
-            studentId: studentId,
-            lastDay: lastDay,
-          ),
+          initialCount: remaining(studentId, fromTerm, from),
+          finalCount: remaining(studentId, lastTerm, dayAfterLast),
           sessionsTaught: creditedInRange
               .where(
-                (key) => classData.attendance[key]?[studentId]?.isPresent == true,
+                (key) =>
+                    classData.attendance[key]?[studentId]?.isPresent == true,
               )
               .length,
           withdrawn: withdrawn,

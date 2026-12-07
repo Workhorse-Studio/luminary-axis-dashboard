@@ -12,7 +12,7 @@ class TeacherDetailsData {
   final Map<String, TermAllocation> allocations;
   final Map<String, List<String>> sessionKeysByClass;
 
-  const TeacherDetailsData({
+  TeacherDetailsData({
     required this.teacherId,
     required this.teacher,
     required this.priorSessionCount,
@@ -23,25 +23,62 @@ class TeacherDetailsData {
     required this.sessionKeysByClass,
   });
 
+  /// Loads one teacher's page.
+  ///
+  /// What other pages have just read (the shared [dashboardCache]: staff,
+  /// classes, assignment history, students) is used as it is; only what is
+  /// missing is read, and reads that do not depend on each other run side by
+  /// side. Opened from the Teachers page after the Dashboard, the only reads
+  /// are the term allocations, which Term Details changes.
   static Future<TeacherDetailsData> load(String teacherId) async {
-    final teacherFuture = firestore.collection('users').doc(teacherId).get();
     final stateFuture = dashboardCache.globalState.get();
     // Allocations change in Term Details, so they are always read afresh.
     final allocationsFuture = dashboardCache.allocations.get(force: true);
-    final everAssigned = await classRosterRepository.classIdsEverAssignedTo(
-      teacherId,
-    );
-    final teacherJson = (await teacherFuture).data();
+    final cachedStaff = dashboardCache.staff.fresh;
+    final cachedClasses = dashboardCache.classes.fresh;
+    final cachedAssignments = dashboardCache.assignmentsByClass.fresh;
+    final cachedStudents = dashboardCache.students.fresh;
+
+    // The teacher, and every class they have been assigned (now or before).
+    final cachedTeacher = cachedStaff?[teacherId];
+    final (teacherJson, everAssigned) = await (
+      cachedTeacher != null
+          ? Future<JSON?>.value(cachedTeacher)
+          : firestore
+                .collection('users')
+                .doc(teacherId)
+                .get()
+                .then((doc) => doc.data()),
+      cachedAssignments != null
+          ? Future<Set<String>>.value({
+              for (final MapEntry(key: classId, value: history)
+                  in cachedAssignments.entries)
+                if (history.any((a) => a.teacherId == teacherId)) classId,
+            })
+          : classRosterRepository.classIdsEverAssignedTo(teacherId),
+    ).wait;
     if (teacherJson == null) {
       throw StateError('Teacher $teacherId does not exist.');
     }
     final teacher = TeacherData.fromJson(teacherJson);
     final classIds = {...teacher.classIds, ...everAssigned};
+
+    // Those classes and their assignment history.
+    final missingClassIds = cachedClasses == null
+        ? classIds
+        : classIds.where((id) => !cachedClasses.containsKey(id)).toSet();
     final (classJson, assignments) = await (
-      documentsByIds('classes', classIds),
-      classRosterRepository.assignmentsForClasses(classIds),
+      missingClassIds.isEmpty
+          ? Future<Map<String, JSON>>.value(const {})
+          : documentsByIds('classes', missingClassIds),
+      cachedAssignments != null
+          ? Future<Map<String, List<ClassTeacherAssignment>>>.value({
+              for (final id in classIds) id: ?cachedAssignments[id],
+            })
+          : classRosterRepository.assignmentsForClasses(classIds),
     ).wait;
     final classes = <String, ClassData>{
+      for (final id in classIds) id: ?cachedClasses?[id],
       for (final MapEntry(key: id, value: json) in classJson.entries)
         id: ClassData.fromJson(json),
     };
@@ -51,31 +88,47 @@ class TeacherDetailsData {
       classes: classes,
       assignmentsByClass: assignments,
     );
+
+    // The students of the classes they taught, with the term and allocations.
     final studentIds = <String>{
       for (final classId in sessionKeysByClass.keys) ...[
         ...?classes[classId]?.studentIds,
-        for (final marks in classes[classId]?.attendance.values ??
-            const <Map<String, AttendanceType>>[])
+        for (final marks
+            in classes[classId]?.attendance.values ??
+                const <Map<String, AttendanceType>>[])
           ...marks.keys,
       ],
     };
+    final missingStudentIds = cachedStudents == null
+        ? studentIds
+        : studentIds.where((id) => !cachedStudents.containsKey(id)).toSet();
     final (studentJson, globalState, allocations) = await (
-      documentsByIds('users', studentIds),
+      missingStudentIds.isEmpty
+          ? Future<Map<String, JSON>>.value(const {})
+          : documentsByIds('users', missingStudentIds),
       stateFuture,
       allocationsFuture,
     ).wait;
     final students = <String, StudentData>{};
-    for (final MapEntry(key: id, value: json) in studentJson.entries) {
+    void addStudent(String id, JSON json) {
       try {
         students[id] = StudentData.fromJson(json);
       } catch (error) {
         debugPrint('Skipping student $id with an unreadable profile: $error');
       }
     }
+
+    for (final id in studentIds) {
+      if (cachedStudents?[id] case final json?) addStudent(id, json);
+    }
+    for (final MapEntry(key: id, value: json) in studentJson.entries) {
+      addStudent(id, json);
+    }
     return TeacherDetailsData(
       teacherId: teacherId,
       teacher: teacher,
-      priorSessionCount: (teacherJson['priorSessionCount'] as num?)?.toInt() ?? 0,
+      priorSessionCount:
+          (teacherJson['priorSessionCount'] as num?)?.toInt() ?? 0,
       globalState: globalState,
       classes: classes,
       students: students,
@@ -84,9 +137,11 @@ class TeacherDetailsData {
     );
   }
 
-  /// The months the range selector offers: from the first lesson this
+  /// The months the range selector offers (worked out once): from the first lesson this
   /// teacher taught (or the first term) to this month.
-  List<MonthKey> get selectableMonths {
+  late final List<MonthKey> selectableMonths = _selectableMonths();
+
+  List<MonthKey> _selectableMonths() {
     final current = MonthKey.of(DateTime.now());
     MonthKey? first;
     for (final keys in sessionKeysByClass.values) {
@@ -99,7 +154,10 @@ class TeacherDetailsData {
       first = MonthKey.of(globalState.terms.first.startDay);
     }
     final start = first ?? current;
-    return monthsBetween(start.compareTo(current) > 0 ? current : start, current);
+    return monthsBetween(
+      start.compareTo(current) > 0 ? current : start,
+      current,
+    );
   }
 }
 
@@ -135,7 +193,8 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
     if (_from != null) return;
     final months = data.selectableMonths;
     final terms = data.globalState.terms;
-    final termIndex = widget.initialTermIndex ??
+    final termIndex =
+        widget.initialTermIndex ??
         (terms.isEmpty
             ? null
             : monthKeyToTermIndex(
@@ -166,7 +225,14 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
         leading: BackButton(
           key: const ValueKey('teacher-details-back'),
           color: AxisColors.lilacPurple20,
-          onPressed: () => Navigator.of(context).maybePop(),
+          // Opened from a link or a refresh there may be nothing to go back
+          // to: the Teachers page is the page above this one.
+          onPressed: () async {
+            final navigator = Navigator.of(context);
+            if (!await navigator.maybePop()) {
+              navigator.pushReplacementNamed(Routes.teachers.slug);
+            }
+          },
         ),
         title: Text('Teacher Details', style: appBarTitle),
         actions: [
@@ -279,7 +345,10 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
                     Text(data.teacher.email, style: caption),
                     if (data.teacher.agencyName.isNotEmpty &&
                         data.teacher.agencyName != data.teacher.name)
-                      Text('Agency: ${data.teacher.agencyName}', style: caption),
+                      Text(
+                        'Agency: ${data.teacher.agencyName}',
+                        style: caption,
+                      ),
                     const SizedBox(height: 4),
                     Text(
                       currentClasses.isEmpty
@@ -290,7 +359,10 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
                   ],
                 ),
               ),
-              _StatTile(label: 'Classes taught', value: '${currentClasses.length}'),
+              _StatTile(
+                label: 'Classes taught',
+                value: '${currentClasses.length}',
+              ),
               _StatTile(label: 'Sessions all-time', value: '${totals.allTime}'),
               if (termIndex != null)
                 _StatTile(
@@ -317,7 +389,9 @@ class TeacherDetailsPageState extends State<TeacherDetailsPage> {
                           unselectedLabelColor: AxisColors.blackPurple20,
                           indicatorColor: AxisColors.lilacPurple20,
                           dividerColor: Colors.transparent,
-                          labelStyle: body2.copyWith(fontWeight: FontWeight.w600),
+                          labelStyle: body2.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
                           unselectedLabelStyle: body2,
                           tabs: const [
                             Tab(text: 'Session Counts'),
@@ -376,13 +450,20 @@ class _StatTile extends StatelessWidget {
     width: 150,
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
     decoration: BoxDecoration(
-      border: Border.all(color: AxisColors.blackPurple20.withValues(alpha: 0.45)),
+      border: Border.all(
+        color: AxisColors.blackPurple20.withValues(alpha: 0.45),
+      ),
       borderRadius: BorderRadius.circular(8),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: caption, maxLines: 1, overflow: TextOverflow.ellipsis),
+        Text(
+          label,
+          style: caption,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         const SizedBox(height: 4),
         Text(value, style: heading3),
       ],
@@ -405,28 +486,32 @@ class _MonthRangeSelector extends StatelessWidget {
     required this.onChanged,
   });
 
-  Widget _picker(String key, String label, MonthKey value, ValueChanged<MonthKey> onPicked) =>
-      Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(label, style: caption),
-          const SizedBox(width: 8),
-          DropdownButton<MonthKey>(
-            key: ValueKey(key),
-            value: value,
-            dropdownColor: AxisColors.blackPurple30,
-            style: body2,
-            underline: const SizedBox(),
-            items: [
-              for (final month in months)
-                DropdownMenuItem(value: month, child: Text(month.label)),
-            ],
-            onChanged: (month) {
-              if (month != null) onPicked(month);
-            },
-          ),
+  Widget _picker(
+    String key,
+    String label,
+    MonthKey value,
+    ValueChanged<MonthKey> onPicked,
+  ) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(label, style: caption),
+      const SizedBox(width: 8),
+      DropdownButton<MonthKey>(
+        key: ValueKey(key),
+        value: value,
+        dropdownColor: AxisColors.blackPurple30,
+        style: body2,
+        underline: const SizedBox(),
+        items: [
+          for (final month in months)
+            DropdownMenuItem(value: month, child: Text(month.label)),
         ],
-      );
+        onChanged: (month) {
+          if (month != null) onPicked(month);
+        },
+      ),
+    ],
+  );
 
   @override
   Widget build(BuildContext context) => Row(
@@ -591,7 +676,11 @@ class _SessionCountsTabState extends State<_SessionCountsTab>
             style: body2,
             overflow: TextOverflow.ellipsis,
           ),
-          1 => Text(row.className, style: body2, overflow: TextOverflow.ellipsis),
+          1 => Text(
+            row.className,
+            style: body2,
+            overflow: TextOverflow.ellipsis,
+          ),
           2 => Text(row.level?.label ?? '–', style: body2),
           3 => Text('${row.initialCount}', style: body2),
           4 => Text('${row.finalCount}', style: body2),
@@ -734,10 +823,9 @@ class _AttendanceSheetsTabState extends State<_AttendanceSheetsTab>
               const AxisTableColumn('Class', width: 180),
               const AxisTableColumn('Level', width: 100),
               for (final day in days)
-                AxisTableColumn(
-                  DateFormat('EEE d MMM').format(day),
-                  width: 96,
-                ),
+                // DD/MM, as in the exports; the table widens a column to
+                // its whole header if need be.
+                AxisTableColumn(attendanceSheetDayLabel(day), width: 96),
             ],
             rowCount: sheet.rows.length,
             rowKey: (index) =>
@@ -803,15 +891,25 @@ class _AttendanceSheetsTabState extends State<_AttendanceSheetsTab>
             cellColor: (row, column) {
               if (column < 3) return null;
               final cell = sheet.rows[row].cells[days[column - 3]];
-              return cell == null ? null : Color(attendanceColorValue(cell.status));
+              return cell == null
+                  ? null
+                  : Color(attendanceColorValue(cell.status));
             },
             cellBuilder: (context, index, column) {
               final row = sheet.rows[index];
               switch (column) {
                 case 0:
-                  return Text(row.studentName, style: body2, overflow: TextOverflow.ellipsis);
+                  return Text(
+                    row.studentName,
+                    style: body2,
+                    overflow: TextOverflow.ellipsis,
+                  );
                 case 1:
-                  return Text(row.className, style: body2, overflow: TextOverflow.ellipsis);
+                  return Text(
+                    row.className,
+                    style: body2,
+                    overflow: TextOverflow.ellipsis,
+                  );
                 case 2:
                   return Text(row.level?.label ?? '–', style: body2);
               }

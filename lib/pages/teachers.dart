@@ -25,7 +25,11 @@ class TeachersPageState extends State<TeachersPage> {
 
   /// The overview for the data and term it was built for, so a rebuild
   /// (typing in the search) does not recount every class.
-  ({_TeachersData data, int term, ({List<TeacherOverviewRow> rows, List<MonthKey> months}) overview})?
+  ({
+    _TeachersData data,
+    int term,
+    ({List<TeacherOverviewRow> rows, List<MonthKey> months}) overview,
+  })?
   _overview;
 
   @override
@@ -111,15 +115,10 @@ class TeachersPageState extends State<TeachersPage> {
     return overview;
   }
 
+  /// Opens the teacher's own link, so a refresh there stays on them.
   void _openTeacher(TeacherOverviewRow row) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        settings: RouteSettings(name: '${Routes.teachers.slug}/${row.teacherId}'),
-        builder: (_) => TeacherDetailsPage(
-          teacherId: row.teacherId,
-          initialTermIndex: currentTermIndex,
-        ),
-      ),
+    Navigator.of(context).pushNamed(
+      teacherDetailsPath(row.teacherId, termIndex: currentTermIndex),
     );
   }
 
@@ -133,7 +132,7 @@ class TeachersPageState extends State<TeachersPage> {
         if (data != null && terms.isNotEmpty)
           AxisDropdownButton<int>(
             key: const ValueKey('teachers-term'),
-            width: 140,
+            width: termSelectorWidth(context, terms),
             entries: [
               for (var i = 0; i < terms.length; i++) (terms[i].termName, i),
             ],
@@ -214,4 +213,22 @@ class TeachersPageState extends State<TeachersPage> {
       },
     );
   }
+}
+
+/// Wide enough for the longest term name in the term selector (its text,
+/// the 20 px inset and the arrow), so no name is cut off ("2026 T…").
+double termSelectorWidth(BuildContext context, List<TermData> terms) {
+  var widest = 0.0;
+  for (final term in terms) {
+    final painter = TextPainter(
+      text: TextSpan(text: term.termName, style: buttonLabel),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    widest = max(widest, painter.width);
+    painter.dispose();
+  }
+  // Text padding (2 × 16) plus the trailing arrow (48) and a little slack.
+  return max(140, (widest + 32 + 48 + 16).ceilToDouble());
 }

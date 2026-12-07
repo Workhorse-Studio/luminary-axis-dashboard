@@ -3,7 +3,10 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:axis_dashboard/main.dart';
+import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pdf/pdf.dart' as pdf;
+import 'package:pdf/widgets.dart' as pw;
 
 import '../teacher_fixtures.dart';
 
@@ -136,6 +139,70 @@ void main() {
       expect(sam.level, StudentLevel.jc1);
     });
 
+    test('counts match the per-student functions across ranges and terms', () {
+      // Two terms, so lessons in the other term must not count.
+      final state = GlobalState(
+        currentTermNum: 0,
+        terms: [
+          fixtureTerm('2026 T4', DateTime(2026, 10, 4), DateTime(2026, 10, 10)),
+          fixtureTerm('2027 T1', DateTime(2026, 10, 10), DateTime(2027, 3, 1)),
+        ],
+      );
+      final twoTerms = {
+        ...allocations,
+        '2027 T1': TermAllocation(
+          sessions: {
+            'c1': {'s1': 8, 's2': 6},
+          },
+        ),
+      };
+      final balances = sessionBalancesByTerm(
+        classId: 'c1',
+        classData: fixtureClass,
+        globalState: state,
+        allocationsByTerm: twoTerms,
+      );
+      for (final (from, to) in [
+        (DateTime(2026, 10), DateTime(2026, 11)),
+        (DateTime(2026, 10, 6), DateTime(2026, 10, 13)),
+        (DateTime(2026, 10, 12), DateTime(2027, 1)),
+      ]) {
+        final rows = buildStudentSessionCounts(
+          sessionKeysByClass: keys,
+          classes: classes,
+          students: students,
+          globalState: state,
+          allocationsByTerm: twoTerms,
+          from: from,
+          toExclusive: to,
+        );
+        for (final row in rows) {
+          expect(
+            row.initialCount,
+            sessionsRemainingBefore(
+              balances: balances,
+              classData: fixtureClass,
+              globalState: state,
+              studentId: row.studentId,
+              day: from,
+            ),
+            reason: '${row.studentId} from $from',
+          );
+          expect(
+            row.finalCount,
+            sessionsRemainingAfter(
+              balances: balances,
+              classData: fixtureClass,
+              globalState: state,
+              studentId: row.studentId,
+              lastDay: to.subtract(const Duration(days: 1)),
+            ),
+            reason: '${row.studentId} to $to',
+          );
+        }
+      }
+    });
+
     test('a range starting mid-term starts from what was left', () {
       final rows = buildStudentSessionCounts(
         sessionKeysByClass: keys,
@@ -235,9 +302,43 @@ void main() {
             .toUpperCase();
         expect(styles, contains('FF$rgb'));
       }
+      // Day headers as DD/MM, in columns wide enough for them.
+      expect(worksheet, contains('>05/10<'));
+      expect(worksheet, contains('>12/10<'));
+      expect(worksheet, isNot(contains('Mon 5 Oct')));
+      final dayColumn = RegExp(
+        r'<col min="4" max="5" width="([0-9.]+)"',
+      ).firstMatch(worksheet);
+      expect(dayColumn, isNotNull);
+      expect(double.parse(dayColumn!.group(1)!), greaterThanOrEqualTo(8));
       expect(xlsxColumnName(0), 'A');
       expect(xlsxColumnName(25), 'Z');
       expect(xlsxColumnName(26), 'AA');
+    });
+
+    test('day headers are DD/MM', () {
+      expect(attendanceSheetDayLabel(DateTime(2026, 12, 7)), '07/12');
+      expect(attendanceSheetDayLabel(DateTime(2027, 1, 15)), '15/01');
+    });
+
+    test('pdf day columns fit their DD/MM header on one line', () {
+      final font = pw.Font.helveticaBold();
+      final width = attendancePdfDayWidth(sheet, font);
+      final measured = font
+          .getFont(pw.Context(document: pdf.PdfDocument()))
+          .stringMetrics('05/10');
+      // 7 pt text, 3 pt padding each side.
+      expect(width, greaterThanOrEqualTo(measured.advanceWidth * 7 + 6));
+    });
+
+    testWidgets('png day columns fit their DD/MM header', (tester) async {
+      final painter = TextPainter(
+        text: const TextSpan(text: '05/10', style: attendancePngHeaderStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      // The header is laid out 8 px narrower than its column.
+      expect(attendancePngDayWidth(sheet) - 8, greaterThan(painter.width));
+      painter.dispose();
     });
 
     testWidgets('pdf export renders', (tester) async {

@@ -47,8 +47,8 @@ class DashboardPageState extends State<DashboardPage> {
     super.setState(fn);
   }
 
-  /// Hands the staff and classes just read to the Teachers page, which shows
-  /// them at once while it reloads.
+  /// Hands the staff, classes and students just read to the Teachers and
+  /// Teacher Details pages, which use them instead of reading them again.
   void _shareWithOtherPages() {
     try {
       _primeSharedCache();
@@ -66,6 +66,10 @@ class DashboardPageState extends State<DashboardPage> {
       for (final entry in classesCache.registry.entries)
         if (entry.value.data() case final JSON data)
           entry.key: ClassData.fromJson(data),
+    });
+    dashboardCache.students.prime(<String, JSON>{
+      for (final entry in studentsCache.registry.entries)
+        if (entry.value.data() case final JSON data) entry.key: data,
     });
   }
 

@@ -50,8 +50,9 @@ class ProtectedPageState extends State<ProtectedPage> {
   }
 
   bool _allowed() {
-    final route = Routes.values.where((route) => route.slug == _routeName);
-    return route.isEmpty || hasRolesForRoute(route.first);
+    // A sub-page (`/teachers/<id>`) needs the roles of the page it is under.
+    final route = routeForName(_routeName);
+    return route == null || hasRolesForRoute(route);
   }
 
   Future<void> _check() async {
